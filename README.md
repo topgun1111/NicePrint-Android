@@ -2,20 +2,28 @@
 
 NicePrint Android is a standalone Android port of [NicePrint for Windows](https://github.com/topgun1111/NicePrint). The goal is the same classic print workspace and the same printed result from the same job. Match the Windows interface on wide screens and adapt the same controls to narrow touch screens.
 
-**Status:** Repository and port plan established. Implementation starts with the layout engine and the classic preview workspace.
+**Status:** First Android working copy. It implements the classic workspace, document import, layout preview, page editing, PDF and PNG export, Android print submission, and editable snapshots with Recent Prints.
+
+## Build the working copy
+
+Use JDK 17 and the Android SDK with platform 35. Run `./gradlew testDebugUnitTest lintDebug assembleDebug` from the repository root. The debug APK is generated at `app/build/outputs/apk/debug/app-debug.apk`. It uses a separate package identifier for testing. On Windows run `gradlew.bat` with the same tasks.
+
+The first copy uses Kotlin and Android Views with a custom paper canvas. This keeps the classic controls and print workspace lightweight. Try PDF and image import, 2-up or custom duplex, long-press on a page, and **Save as PDF**. Recent Prints is in the main menu. The copies setting applies to PDF export. Set physical copies in Android's print dialog.
+
+Virtual-printer intake, vendor tray and maintenance controls, physical Brother validation, and production signing and updates are future work. The system print dialog applies one media orientation to a job. Use explicit PDF export when you need to preserve mixed side orientations.
 
 **Windows baseline:** [`768e1794`, preview 0.1.39](https://github.com/topgun1111/NicePrint/tree/768e179490f803f1e1d3ff8cb07c3c44418caeee). This includes editable snapshots, embedded thumbnails, and faster wheel navigation.
 
 ## Architecture
 
-Use Kotlin and Jetpack Compose for the app and plain Kotlin for the layout rules. Port the behavior from the Windows core using shared test fixtures. The existing WinUI workspace, Windows spooler, and MSIX installer are tightly bound to Windows. Kotlin keeps the Android print, storage, and lifecycle integration native. Start with one Android app module and one JVM layout module. Standard builds and tests use GitHub Actions, with no backend or recurring service required.
+Use Kotlin and Android Views for the initial app and plain Kotlin for the layout rules. Port the behavior from the Windows core using shared test fixtures. The existing WinUI workspace, Windows spooler, and MSIX installer are tightly bound to Windows. Kotlin keeps the Android print, storage, and lifecycle integration native. The first copy keeps the layout rules free of Android dependencies while using a single app module. Standard builds and tests use GitHub Actions, with no backend or recurring service required.
 
 | Layer | Windows reference | Android implementation |
 | --- | --- | --- |
 | Page model and sheet planning | `PageWorkspace.cs`, `SheetLayout.cs`, `PagePlacement.cs`, `PrintGeometry.cs` | Stable page IDs, immutable job state, and a deterministic sheet plan in physical units. Carry over layout ordering, grid choices, normalized placement, and front/back pairing. |
 | Document intake and workspace | `PreviewDocument.cs`, `CaptureInbox.cs`, `VirtualPrinterTask.cs` | System file picker, Open with, single and multiple Share to NicePrint, and a durable incoming-job queue. Stage local copies before adding pages and isolate failed imports. Add system virtual-printer capture in a later slice. |
 | Rendering and export | `SheetRenderer.cs`, `PageThumbnail.cs` | Native PDF and image decoding with bounded caches. Use the same placement and compositing rules for the preview, sheet PNG, snapshot cover, PDF export, and print. Keep preview resolution separate from output resolution. |
-| Workspace and interaction | `PreviewWindow.Classic.cs`, `PreviewWindow.Resize.cs`, `SideWheelNavigator.cs` | Custom Compose controls and a paper canvas using the Windows palette, spacing, toolbar and tabs as the reference. Support touch plus mouse, wheel, and keyboard. |
+| Workspace and interaction | `PreviewWindow.Classic.cs`, `PreviewWindow.Resize.cs`, `SideWheelNavigator.cs` | Classic Android controls and a custom paper canvas using the Windows palette, spacing, toolbar and tabs as the reference. Support touch plus mouse, wheel, and keyboard. |
 | Printing and printer controls | `PhysicalPrinter.cs`, `PreviewWindow.PrinterUi.cs` | Android print adapter plus a printer capability interface. Provide system print and PDF first. Evaluate direct IPP or a vendor-supported path where necessary for tray and maintenance parity. |
 | Snapshots and settings | `PrintSnapshot.cs`, `PreviewWindow.Snapshots.cs`, Windows thumbnail provider | Read and write the Windows version 1 archive. Add a thumbnail history, Open with, export to user-selected storage, and settings for the last layout and supported output choices. |
 | Distribution | Windows preview workflow and updater | Android-only CI, emulator smoke tests, and signed APK releases once release setup is authorized. Keep one application ID and signing key for upgrades. |
