@@ -30,7 +30,11 @@ class MainActivity : Activity() {
     private var noteDraft: String? = null
     private var renderGeneration = 0
     private val previews = android.util.LruCache<Int, Bitmap>(4)
-    private val session by lazy { EditorSession(this) }
+    private data class RetainedEditor(
+        val session: EditorSession, val job: Job, val side: Int, val selection: Int, val tab: Int,
+        val panelOpen: Boolean, val zoom: Float, val removed: Pair<Int, Page>?, val draftPage: Page?, val noteDraft: String?
+    )
+    private lateinit var session: EditorSession
     private val workspace get() = session.files
     private var editorClosing = false
     private val captureInbox by lazy { CaptureInbox(this) }
@@ -78,7 +82,10 @@ class MainActivity : Activity() {
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
-        options = Options(
+        @Suppress("DEPRECATION")
+        val retained = lastNonConfigurationInstance as? RetainedEditor
+        session = retained?.session ?: EditorSession(this)
+        options = retained?.job?.options ?: Options(
             mode = Mode.entries.getOrElse(prefs.getInt("mode", 1)) { Mode.ONE },
             paper = Paper.entries.getOrElse(prefs.getInt("paper", 0)) { Paper.A4 },
             orientation = Orientation.entries.getOrElse(prefs.getInt("orientation", 0)) { Orientation.AUTO },
@@ -87,12 +94,27 @@ class MainActivity : Activity() {
             front = Grid(prefs.getInt("frontColumns", 2), prefs.getInt("frontRows", 1)),
             back = Grid(prefs.getInt("backColumns", 1), prefs.getInt("backRows", 1))
         )
-        job = Job(pages, options)
-        createUi()
+        if (retained != null) {
+            pages = retained.job.pages
+            copies = retained.job.copies
+            index = retained.side
+            selected = retained.selection
+            tab = retained.tab
+            panelOpen = retained.panelOpen
+            removed = retained.removed
+            draftPage = retained.draftPage
+            noteDraft = retained.noteDraft
+        }
+        job = Job(pages, options, copies)
         outputRoute = prefs.getString("outputRoute", null)
             ?: if (prefs.getString("printerAddress", null) != null) "wifi" else ""
-        workspace // Allocate this editor before starting background imports.
-        disk.execute { EditorSession.cleanPreviousWorkspace(this) }
+        createUi()
+        if (retained != null) {
+            paper.setZoom(retained.zoom)
+            render()
+        } else {
+            disk.execute { EditorSession.cleanPreviousWorkspace(this) }
+        }
         if (android.os.Build.VERSION.SDK_INT >= 33) {
             onBackInvokedDispatcher.registerOnBackInvokedCallback(
                 android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, ::closeEditor)
@@ -132,6 +154,10 @@ class MainActivity : Activity() {
         if (intent.action == CAPTURE_ACTION) checkCapture()
     }
 
+    @Deprecated("Retains the in-memory editor through Android configuration changes")
+    override fun onRetainNonConfigurationInstance(): Any =
+        RetainedEditor(session, job, index, selected, tab, panelOpen, paper.zoom, removed, draftPage, noteDraft)
+
     override fun onDestroy() {
         previewTask?.cancel(true)
         prefetchTask?.cancel(true)
@@ -142,7 +168,7 @@ class MainActivity : Activity() {
         finding?.dismiss()
         lanSearch.shutdownNow()
         printerQueries.shutdownNow()
-        disk.execute { session.close() }
+        if (!isChangingConfigurations) disk.execute { session.close() }
         disk.shutdown()
         super.onDestroy()
     }
