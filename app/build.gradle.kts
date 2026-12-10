@@ -20,8 +20,8 @@ android {
         applicationId = "io.github.topgun1111.niceprint"
         minSdk = 26
         targetSdk = 34
-        versionCode = providers.environmentVariable("NICEPRINT_VERSION_CODE").orNull?.toInt() ?: 2000
-        versionName = providers.environmentVariable("NICEPRINT_VERSION_NAME").orNull ?: "0.2.0"
+        versionCode = providers.environmentVariable("NICEPRINT_VERSION_CODE").orNull?.toInt() ?: 3000
+        versionName = providers.environmentVariable("NICEPRINT_VERSION_NAME").orNull ?: "0.3.0"
         testInstrumentationRunner = "io.github.topgun1111.niceprint.WorkspaceSmoke"
     }
 }

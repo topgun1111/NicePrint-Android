@@ -73,11 +73,22 @@ class WorkspaceSmoke : Instrumentation() {
                     android.graphics.Point(150, 150), null)
                 check(cover != null && cover.width > 0)
                 cover.recycle()
-                val store = WorkspaceStore(root)
-                store.save(WorkspaceState(reopened, 0, 1, 1.5f, 2))
-                val saved = checkNotNull(store.load())
-                check(saved.selection == 1 && saved.tab == 2 && saved.zoom == 1.5f)
-                check(saved.job.pages.map(Page::note) == listOf("Fixture", ""))
+                val editor = EditorSession(context)
+                try {
+                    val copy = File(editor.files, "editor-copy.pdf")
+                    output.copyTo(copy)
+                    check(editor.clear() && !copy.exists() && output.isFile && snapshot.isFile)
+                } finally { editor.close() }
+                check(!editor.files.exists())
+
+                val server = PcPrint("10.0.2.2")
+                val pc = server.info("Brother Test")
+                check(pc.selected == "Brother Test" && pc.trays.single().id == "2")
+                val queued = server.print(output, job, pc.selected, "2")
+                check(!queued.printed)
+                check(server.queue().waiting.single().id == 7)
+                check(server.cancel(7) == "Print job cancelled.")
+                check(server.screen().contains("Fixture queued"))
 
                 val captureInbox = CaptureInbox(context)
                 val id = UUID.randomUUID().toString()
@@ -87,14 +98,22 @@ class WorkspaceSmoke : Instrumentation() {
                     check(retry.pdf == capture.pdf)
                     check(captureInbox.pending().count { it.pdf == retry.pdf } == 1)
                     check(openPages(capture.pdf, capture.title).size == 1)
+                    captureInbox.acknowledge(capture)
+                    check(!capture.pdf.exists() && !capture.marker.exists())
+                    output.inputStream().use { captureInbox.stage(id, "Smoke Print", it) { false } }
+                    check(captureInbox.pending().none { it.pdf == capture.pdf })
                 } finally {
                     capture.marker.delete()
                     capture.pdf.delete()
+                    File(capture.marker.parentFile, capture.marker.nameWithoutExtension + ".done").delete()
                 }
             } finally { snapshot.delete() }
         } finally {
             root.deleteRecursively()
+            val files = File(context.cacheDir, "editors").listFiles().orEmpty()
             runOnMainSync { screen.finish() }
+            repeat(50) { if (files.any(File::exists)) Thread.sleep(100) }
+            check(files.none(File::exists)) { "Closing the editor left imported files." }
         }
     }
 

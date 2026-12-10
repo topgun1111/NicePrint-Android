@@ -2,20 +2,22 @@
 
 NicePrint Android is a standalone Android port of [NicePrint for Windows](https://github.com/topgun1111/NicePrint). The goal is the same classic print workspace and the same printed result from the same job. Match the Windows interface on wide screens and adapt the same controls to narrow touch screens.
 
-**Status:** Android 0.2 adds the user-enabled NicePrint virtual printer, session recovery, printer controls for compatible IPP/IPPS devices, thumbnail access through Android Files, and verified GitHub APK updates.
+**Status:** Android 0.3 adds an in-app print picker for Wi-Fi printers and PCShare’s Windows Print service. Closing the editor clears the active job and its temporary copies.
 
 ## Build the working copy
 
 Use JDK 17 and the Android SDK with platform 35. Run `./gradlew testDebugUnitTest lintDebug assembleDebug` from the repository root. The debug APK is generated at `app/build/outputs/apk/debug/app-debug.apk`. It uses a separate package identifier for testing. On Windows run `gradlew.bat` with the same tasks.
 
-The first copy uses Kotlin and Android Views with a custom paper canvas. This keeps the classic controls and print workspace lightweight. Try PDF and image import, 2-up or custom duplex, long-press on a page, and **Save as PDF**. Recent Prints is in the main menu. The copies setting applies to PDF export. Set physical copies in Android's print dialog.
+The first copy uses Kotlin and Android Views with a custom paper canvas. This keeps the classic controls and print workspace lightweight. Try PDF and image import, 2-up or custom duplex, long-press on a page, and **Save as PDF**. Recent Prints is in the main menu. The copies setting applies to PDF export and native print jobs.
 
 ### Printing and snapshots
 
-- Use **Menu → Enable NicePrint printer** and enable the service in Android Printing settings. Choose NicePrint in another app’s Print dialog to capture pages into the active job. Tap the capture notification or reopen NicePrint to collect a finished job. Choose a physical destination when printing the edited pages.
-- **Menu → Printers** connects to a local printer with an IPP or IPPS address. Use an explicit local numeric address for cleartext IPP, for example `ipp://192.168.1.25/ipp/print`. Use IPPS for encrypted transport. The app reads supported paper sizes, trays, duplex edges, and available printable margins. The printer toolbar opens reported web controls or Android Printing settings. Queue information and cancellation depend on the selected print route and device.
-- Direct printing supports PDF and compatible PWG Raster printers. The Android print dialog covers other formats via the installed print service and applies one media orientation to a job. Export a PDF to preserve mixed side orientations. Physical Brother output, tray and maintenance behavior require a real printer test.
-- **Recent Prints** opens editable archives with covers. Android Files also has a NicePrint location with thumbnails. NicePrint reads and writes Windows version 1 snapshots. External file managers decide which thumbnails they display.
+- Tap **Print** for NicePrint’s own destination picker. **Find Wi-Fi printers** uses DNS-SD and falls back to IPP probing on the connected private Wi-Fi or Ethernet subnet. A local IPv4 address or an IPP/IPPS URL also works. Direct printing uses PDF or PWG Raster. JPEG-only printers support one-sided output. Direct printer capabilities determine available paper, trays, margins, and duplex.
+- **Find Windows PC Print** discovers the existing PCShare `pcprint.py` service on port 8799. Run the service on your Windows PC, then select one of its Windows printers. For Tailscale, enter the PC’s Tailscale IPv4 address. NicePrint passes its final PDF at actual size, along with the hardware copies, duplex and optional tray settings. The app can show the PC queue and activity log and cancel a waiting job.
+- **Enable NicePrint printer** exposes NicePrint in Android’s system print dialog for **other apps**. Select it there to send pages into the editor. Printing those pages from NicePrint itself uses its own picker.
+- **Close editor** or Back clears the active job and temporary imported copies. Switching apps leaves the open editor alone. If Android kills the process, stale editor copies are cleaned next time NicePrint opens. Originals and saved **Recent Prints** snapshots remain available. Android Files exposes the saved snapshots with thumbnails.
+
+The PC bridge follows the print protocol in [PCShare](https://github.com/topgun1111/pcshare/tree/c0cbe83) and reuses the service already installed on Windows. The emulator checks a compatible local fixture. Physical output still needs testing with the target Windows PC and printer.
 
 ### Release maintenance
 
@@ -23,7 +25,7 @@ The manual **Release Android APK** workflow signs the stable package and publish
 
 For initial signing only, put a short-lived fine-grained GitHub token scoped to this repository with **Secrets: Read and write** in the repository secret `NICEPRINT_PROVISION_TOKEN`. Run the release workflow from `main` with provisioning enabled. The workflow generates the key in GitHub Actions, stores `NICEPRINT_SIGNING_BUNDLE`, and removes the one-time secret. Later releases use the stored bundle with provisioning disabled. Keep the bundle for the life of this application ID.
 
-The Android CI workflow covers layout and IPP protocol tests, lint, debug compilation, and an emulator smoke test for the workspace, preview colors, exported PDF, snapshot rendering and recovery, and capture spool.
+The Android CI workflow covers layout and IPP protocol tests, lint, debug compilation, and an emulator smoke test for the workspace, preview colors, exported PDF, editor cleanup, snapshot and capture handling, and PC Print protocol.
 
 **Windows baseline:** [`768e1794`, preview 0.1.39](https://github.com/topgun1111/NicePrint/tree/768e179490f803f1e1d3ff8cb07c3c44418caeee). This includes editable snapshots, embedded thumbnails, and faster wheel navigation.
 
@@ -51,7 +53,7 @@ Use Kotlin and Android Views for the initial app and plain Kotlin for the layout
 
 ### 2. Deliver a working import-to-preview slice
 
-- Import multiple PDF, PNG, JPEG, and BMP files from the picker or Android sharing. Keep the active workspace open and append files in order. Recover staged work after process recreation and preserve the current side, zoom, selection, and pending note across folding or rotation. Queue new imports while an edit or print is in progress.
+- Import multiple PDF, PNG, JPEG, and BMP files from the picker or Android sharing. Keep the active workspace open and append files in order. Keep the current side, zoom, selection, and pending note across folding or rotation while the editor is open. Queue new imports while an edit or print is in progress.
 - Build the gray toolbar with the same icon order, Layout / Jobs / Notes tabs, white paper on the gray background, and status strip. On a tablet or unfolded foldable use the left sidebar and paper side by side wherever the window fits. On the cover screen keep the paper readable and reveal the same sidebar controls in a collapsible panel. Keep touch hit areas large enough without visually enlarging every icon.
 - Render a printable side at a time. Keep the visible side on screen while the requested side loads. Prefetch adjacent sides, skip rendering intermediate requests during fast navigation, and cancel obsolete jobs. Use next/previous actions and swipes when fitted, preserve pan and pinch at higher zoom, and support wheel navigation and modifier-wheel zoom with a mouse.
 - Verify file order and thumbnail generation, repeated imports, a corrupt document alongside valid files, and smooth navigation on a large job.

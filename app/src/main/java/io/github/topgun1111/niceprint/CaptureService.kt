@@ -42,11 +42,23 @@ internal class CaptureInbox(context: Context) {
             else Capture(pdf, marker, runCatching { marker.readText().take(160) }.getOrDefault("Captured print"))
         }
 
-    fun stage(id: String, title: String, source: InputStream, cancelled: () -> Boolean): Capture {
+    fun acknowledge(capture: Capture) = synchronized(lock) {
+        val done = File(directory, capture.marker.nameWithoutExtension + ".done")
+        if (capture.marker.exists()) {
+            atomicWrite(done) { }
+            if (capture.marker.delete()) capture.pdf.delete()
+        }
+    }
+
+    fun stage(id: String, title: String, source: InputStream, cancelled: () -> Boolean): Capture = synchronized(lock) {
         val key = MessageDigest.getInstance("SHA-256").digest(id.toByteArray()).joinToString("") { "%02x".format(it) }
         val pdf = File(directory, "$key.pdf")
         val marker = File(directory, "$key.pending")
-        if (File(directory, "$key.done").isFile && pdf.isFile) return Capture(pdf, marker, title)
+        if (File(directory, "$key.done").isFile) {
+            marker.delete()
+            pdf.delete()
+            return@synchronized Capture(pdf, marker, title)
+        }
         if (!pdf.isFile) {
             val header = ByteArray(5)
             java.io.DataInputStream(source).readFully(header)
@@ -59,10 +71,13 @@ internal class CaptureInbox(context: Context) {
         }
         check(!cancelled()) { "Print capture cancelled" }
         atomicWrite(marker) { it.write(title.take(160).ifBlank { "Captured print" }.toByteArray()) }
-        return Capture(pdf, marker, title)
+        Capture(pdf, marker, title)
     }
 
-    companion object { const val NOTIFICATION_ID = 103 }
+    companion object {
+        const val NOTIFICATION_ID = 103
+        private val lock = Any()
+    }
 }
 
 internal fun atomicWrite(file: File, writer: (OutputStream) -> Unit) {

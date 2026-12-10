@@ -9,8 +9,6 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
-import android.print.PrintJob
-import android.print.PrintManager
 import android.text.InputFilter
 import android.view.Gravity
 import android.view.View
@@ -32,8 +30,9 @@ class MainActivity : Activity() {
     private var noteDraft: String? = null
     private var renderGeneration = 0
     private val previews = android.util.LruCache<Int, Bitmap>(4)
-    private val workspace by lazy { File(filesDir, "workspace").apply { mkdirs() } }
-    private val workspaceStore by lazy { WorkspaceStore(workspace) }
+    private val session by lazy { EditorSession(this) }
+    private val workspace get() = session.files
+    private var editorClosing = false
     private val captureInbox by lazy { CaptureInbox(this) }
     private var capturePending = false
     private val captureReceiver = object : android.content.BroadcastReceiver() {
@@ -63,13 +62,19 @@ class MainActivity : Activity() {
     private var sideToExport = 0
     private var exportJob: Job? = null
     private var snapshotToExport: File? = null
-    private var backgroundPrints = mutableSetOf<android.print.PrintJobId>()
     private var pendingImports = ArrayDeque<Uri>()
     private var wide = false
     private var printer: IppClient? = null
     private var printerProfile: IppProfile? = null
     private var tray: String? = null
-    private var directOutput = false
+    private var outputRoute = ""
+    private val directOutput get() = outputRoute == "wifi"
+    private var pc: PcPrint? = null
+    private var pcProfile: PcPrinter? = null
+    private var pcTray: String? = null
+    private val printerQueries = Executors.newSingleThreadExecutor()
+    private val lanSearch = Executors.newSingleThreadExecutor()
+    private var finding: AlertDialog? = null
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
@@ -84,28 +89,23 @@ class MainActivity : Activity() {
         )
         job = Job(pages, options)
         createUi()
-        directOutput = prefs.getBoolean("directPrinter", false)
-        busy = true
-        disk.execute {
-            val restored = runCatching { workspaceStore.load() }
-            runOnUiThread {
-                if (isDestroyed) return@runOnUiThread
-                busy = false
-                restored.getOrNull()?.let {
-                    pages = it.job.pages
-                    options = it.job.options
-                    copies = it.job.copies
-                    index = it.side
-                    selected = it.selection.takeIf(pages.indices::contains) ?: -1
-                    tab = it.tab.coerceIn(0, 2)
-                    paper.setZoom(it.zoom)
-                    rebuild(persist = false)
-                }
-                if (restored.isFailure) showStatus("The saved workspace could not be restored.")
-                if (state == null) receive(intent)
-                nextTask()
-            }
+        outputRoute = prefs.getString("outputRoute", null)
+            ?: if (prefs.getString("printerAddress", null) != null) "wifi" else ""
+        workspace // Allocate this editor before starting background imports.
+        disk.execute { EditorSession.cleanPreviousWorkspace(this) }
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, ::closeEditor)
         }
+        if (state == null) receive(intent)
+    }
+
+    @Deprecated("For devices before predictive back")
+    override fun onBackPressed() = closeEditor()
+
+    private fun closeEditor() {
+        editorClosing = true
+        finishAndRemoveTask()
     }
 
     override fun onStart() {
@@ -118,7 +118,6 @@ class MainActivity : Activity() {
 
     override fun onStop() {
         unregisterReceiver(captureReceiver)
-        if (!busy) persistWorkspace()
         super.onStop()
     }
 
@@ -138,6 +137,12 @@ class MainActivity : Activity() {
         prefetchTask?.cancel(true)
         thumbnailWorker.shutdownNow()
         rendering.shutdownNow()
+        thumbnails.evictAll()
+        previews.evictAll()
+        finding?.dismiss()
+        lanSearch.shutdownNow()
+        printerQueries.shutdownNow()
+        disk.execute { session.close() }
         disk.shutdown()
         super.onDestroy()
     }
@@ -297,13 +302,22 @@ class MainActivity : Activity() {
     private fun layoutPanel(panel: LinearLayout) {
         val profile = printerProfile
         val output = when {
-            !directOutput -> "Android print dialog"
-            profile != null -> profile.name
-            else -> "Network printer"
+            outputRoute == "pc" -> pcProfile?.label ?: prefs.getString("pcAddress", null) ?: "Windows PC Print"
+            directOutput -> profile?.name ?: prefs.getString("printerAddress", null) ?: "Wi-Fi printer"
+            else -> "Choose Wi-Fi or PC Print"
         }
         row(panel, "Printer  ·  $output") { printerMenu() }
         if (directOutput && profile != null) {
             row(panel, "Paper source  ·  ${tray ?: "Printer default"}") { chooseTray() }
+        }
+        if (outputRoute == "pc" && pcProfile != null) {
+            row(panel, "Windows printer  ·  ${pcProfile?.selected ?: "Default"}") {
+                val windows = pcProfile
+                val target = pc
+                if (windows != null && target != null) choose("Windows printer", windows.names,
+                    windows.names.indexOf(windows.selected)) { connectPc(target.address, windows.names[it], false) }
+            }
+            row(panel, "Paper source  ·  " + (pcProfile?.trays?.firstOrNull { it.id == pcTray }?.name ?: "Printer default")) { choosePcTray() }
         }
         row(panel, "Copies  ·  " + copies) {
             val input = EditText(this).apply {
@@ -467,6 +481,7 @@ class MainActivity : Activity() {
 
     private fun mainMenu(anchor: View) = popup(anchor, listOf(
         "Add files…" to { open() }, "Open print snapshot…" to { open(true) },
+        "Close editor" to { closeEditor() },
         "Enable NicePrint printer…" to { captureSettings() },
         "Printers…" to { printerMenu() }, "Print queue" to { printQueue() },
         "Check for updates…" to { checkUpdates() },
@@ -578,8 +593,13 @@ class MainActivity : Activity() {
                 pages = emptyList()
                 selected = -1
                 removed = null
+                draftPage = null
+                noteDraft = null
                 rebuild()
-                showStatus("Ready")
+                thumbnails.evictAll()
+                work("Clearing imported copies…", session::clear) { removed ->
+                    showStatus(if (removed) "Ready" else "Some temporary copies could not be cleared.")
+                }
             }.show()
     }
 
@@ -591,14 +611,13 @@ class MainActivity : Activity() {
         if (tab != 0) refreshPanel()
     }
 
-    private fun rebuild(focus: Boolean = false, persist: Boolean = true) {
+    private fun rebuild(focus: Boolean = false) {
         job = Job(pages, options, copies)
         previews.evictAll()
         if (focus && selected in pages.indices) index = job.layout.sideOf(selected)
         index = index.coerceIn(0, (job.layout.sideCount - 1).coerceAtLeast(0))
         refreshPanel()
         render()
-        if (persist) persistWorkspace()
     }
 
     private fun moveSide(direction: Int) {
@@ -636,11 +655,12 @@ class MainActivity : Activity() {
         }
         val profile = printerProfile.takeIf { directOutput }
         val paperSource = tray
-        val display = plannedSide(request, requested, profile, paperSource)
+        val margin = pcMargins(pcProfile.takeIf { outputRoute == "pc" })
+        val display = plannedSide(request, requested, profile, paperSource, margin)
         previews.get(requested)?.let {
             paper.show(it, display.size, display.slots)
             refreshSelection()
-            prefetch(request, requested, generation, profile, paperSource)
+            prefetch(request, requested, generation, profile, paperSource, margin)
             return
         }
         paper.selection = null
@@ -654,7 +674,7 @@ class MainActivity : Activity() {
                         previews.put(requested, image)
                         paper.show(image, display.size, display.slots)
                         refreshSelection()
-                        prefetch(request, requested, generation, profile, paperSource)
+                        prefetch(request, requested, generation, profile, paperSource, margin)
                     } else image.recycle()
                 }
             } catch (error: Exception) {
@@ -663,7 +683,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun prefetch(request: Job, visible: Int, generation: Int, profile: IppProfile?, source: String?) {
+    private fun prefetch(request: Job, visible: Int, generation: Int, profile: IppProfile?, source: String?, margin: Margins?) {
         val candidates = listOf(visible + 1, visible - 1).filter {
             it in 0 until request.layout.sideCount && previews.get(it) == null
         }
@@ -671,7 +691,7 @@ class MainActivity : Activity() {
         prefetchTask = rendering.submit {
             for (side in candidates) {
                 if (Thread.currentThread().isInterrupted) break
-                val image = runCatching { previewBitmap(request, plannedSide(request, side, profile, source)) }.getOrNull()
+                val image = runCatching { previewBitmap(request, plannedSide(request, side, profile, source, margin)) }.getOrNull()
                     ?: continue
                 runOnUiThread {
                     if (!isDestroyed && generation == renderGeneration) previews.put(side, image) else image.recycle()
@@ -747,7 +767,7 @@ class MainActivity : Activity() {
     }
 
     private fun processImports() {
-        if (busy || pendingImports.isEmpty()) return
+        if (editorClosing || busy || pendingImports.isEmpty()) return
         val uris = List(pendingImports.size) { pendingImports.removeFirst() }
         showStatus("Opening documents…")
         busy = true
@@ -759,7 +779,7 @@ class MainActivity : Activity() {
                 catch (error: Exception) { failures += error.message ?: "Unknown import error" }
             }
             runOnUiThread {
-                if (isDestroyed) return@runOnUiThread
+                if (editorClosing || isDestroyed) return@runOnUiThread
                 busy = false
                 if (added.isNotEmpty()) {
                     pages = pages + added
@@ -858,23 +878,7 @@ class MainActivity : Activity() {
 
     private fun print() {
         if (pages.isEmpty() || busy) return showStatus(if (busy) "Wait for the current operation" else "Add files to print")
-        if (directOutput) {
-            submitDirect()
-            return
-        }
-        submitAndroid(job)
-    }
-
-    private fun submitAndroid(submission: Job) {
-        val manager = getSystemService(PrintManager::class.java)
-        if (manager == null) return showStatus("Android printing is unavailable")
-        try {
-            val adapter = Printer(submission, disk)
-            val print = manager.print("NicePrint", adapter, printDefaults(submission))
-            watchPrint(print, submission, adapter)
-        } catch (error: Exception) {
-            showStatus(error.message ?: "Could not start Android printing")
-        }
+        printerMenu(printAfter = true)
     }
 
     private fun checkUpdates() {
@@ -906,7 +910,6 @@ class MainActivity : Activity() {
             return
         }
         work("Preparing update…", { Updates(this).verifyStaged() }) {
-            persistWorkspace()
             val uri = Updates.updateUri(this)
             val installer = Intent(Intent.ACTION_VIEW).setDataAndType(uri, APK_TYPE)
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -914,54 +917,185 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun printerMenu() {
-        val saved = prefs.getString("printerAddress", null)
-        val items = mutableListOf<Pair<String, () -> Unit>>(
-            "Android print dialog" to {
-                directOutput = false
-                prefs.edit().putBoolean("directPrinter", false).apply()
-                rebuild()
-            },
-            "Connect to a network printer…" to { configurePrinter() }
-        )
-        if (saved != null) items += "Refresh saved printer" to { connectPrinter(saved) }
-        items += "Android printing settings" to { openPrintSettings() }
-        choose("Printer", items.map { it.first }) { items[it].second() }
+    private fun printerMenu(printAfter: Boolean = false) {
+        if (editorClosing || busy) return showStatus("Wait for the current operation.")
+        val wifi = prefs.getString("printerAddress", null)
+        val savedPc = prefs.getString("pcAddress", null)
+        val items = mutableListOf<Pair<String, () -> Unit>>()
+        if (wifi != null) items += "Wi-Fi · ${printerProfile?.name ?: wifi}" to {
+            connectPrinter(wifi, printAfter)
+        }
+        if (savedPc != null) items += "PC Print · ${pcProfile?.label ?: savedPc}" to {
+            connectPc(savedPc, prefs.getString("pcPrinter:$savedPc", null), printAfter)
+        }
+        items += "Find Wi-Fi printers…" to { discover(pcMode = false, printAfter = printAfter) }
+        items += "Find Windows PC Print…" to { discover(pcMode = true, printAfter = printAfter) }
+        items += "Enter Wi-Fi printer address…" to { configurePrinter(printAfter = printAfter) }
+        items += "Enter Windows PC address…" to { configurePrinter(pcMode = true, printAfter = printAfter) }
+        if (printAfter) items += "Save PDF…" to { export(false) }
+        choose(if (printAfter) "Print with NicePrint" else "Printers", items.map { it.first }) { items[it].second() }
     }
 
-    private fun configurePrinter() {
+    private fun discover(pcMode: Boolean, printAfter: Boolean) {
+        if (finding != null) return
+        val results = mutableListOf<DiscoveredPrinter>()
+        val labels = ArrayAdapter<String>(this, android.R.layout.simple_list_item_1)
+        val list = ListView(this).apply {
+            adapter = labels
+            minimumHeight = dp(180)
+        }
+        val message = label(if (pcMode) "Looking for PC Print on this Wi-Fi network…" else "Looking for Wi-Fi printers…").apply {
+            setPadding(dp(20), dp(10), dp(20), dp(4))
+        }
+        val body = column().apply { addView(message); addView(list, LinearLayout.LayoutParams(-1, dp(250))) }
+        val dialog = AlertDialog.Builder(this).setTitle(if (pcMode) "Windows PC Print" else "Wi-Fi printers")
+            .setView(body).setNegativeButton("Close", null)
+            .setNeutralButton("Enter address…") { _, _ -> configurePrinter(pcMode, printAfter) }.create()
+        finding = dialog
+        fun add(printer: DiscoveredPrinter) {
+            if (!dialog.isShowing || results.any { it.address == printer.address }) return
+            val host = runCatching { java.net.URI(printer.address).host }.getOrNull()
+            if (host != null && results.any { runCatching { java.net.URI(it.address).host }.getOrNull() == host }) return
+            results += printer
+            labels.add("${printer.name}\n${printer.address}")
+            message.text = "Choose a printer."
+        }
+        var search: Future<*>? = null
+        val fallback = Runnable {
+            if (!dialog.isShowing || results.isNotEmpty()) return@Runnable
+            search = lanSearch.submit {
+                val callback: (DiscoveredPrinter) -> Unit = { device -> runOnUiThread { add(device) } }
+                runCatching {
+                    if (pcMode) PrinterLanSearch.pc(this, callback)
+                    else PrinterLanSearch.wifi(this, callback)
+                }
+                runOnUiThread {
+                    if (dialog.isShowing && results.isEmpty()) message.text = "No devices found. Enter the printer or PC address."
+                }
+            }
+        }
+        val discovery = if (!pcMode) runCatching { WifiPrinterDiscovery(this, ::add) }.getOrNull() else null
+        dialog.setOnDismissListener {
+            discovery?.close()
+            paper.removeCallbacks(fallback)
+            search?.cancel(true)
+            finding = null
+        }
+        list.setOnItemClickListener { _, _, position, _ ->
+            val choice = results[position]
+            dialog.dismiss()
+            if (pcMode) connectPc(choice.address, null, printAfter)
+            else connectPrinter(choice.address, printAfter)
+        }
+        dialog.show()
+        discovery?.let { runCatching { it.start() } }
+        paper.postDelayed(fallback, if (pcMode) 0 else 3200)
+    }
+
+    private fun configurePrinter(pcMode: Boolean = false, printAfter: Boolean = false) {
         val input = EditText(this).apply {
             setSingleLine()
-            inputType = android.text.InputType.TYPE_TEXT_VARIATION_URI
-            hint = "ipp://192.168.1.25/ipp/print"
-            setText(prefs.getString("printerAddress", ""))
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_URI
+            hint = if (pcMode) "192.168.1.10" else "ipp://192.168.1.25/ipp/print"
+            setText(prefs.getString(if (pcMode) "pcAddress" else "printerAddress", ""))
         }
-        AlertDialog.Builder(this).setTitle("Network printer").setView(input)
-            .setMessage("Enter the printer’s IPP or IPPS address.")
+        AlertDialog.Builder(this).setTitle(if (pcMode) "Windows PC Print" else "Wi-Fi printer").setView(input)
+            .setMessage(if (pcMode) "Enter the IPv4 address of the Windows PC running pcprint.py."
+                else "Enter a local IPv4 address, or an IPP or IPPS URL.")
             .setNegativeButton("Cancel", null).setPositiveButton("Connect") { _, _ ->
-                connectPrinter(input.text.toString())
+                val address = input.text.toString().trim()
+                if (pcMode) connectPc(address, null, printAfter) else connectPrinter(address, printAfter)
             }.show()
     }
 
-    private fun connectPrinter(address: String, ready: (() -> Unit)? = null) {
-        work("Checking printer capabilities…", {
-            val target = IppClient(address)
-            target to target.info()
-        }) { (target, profile) ->
+    private fun connectPrinter(address: String, printAfter: Boolean = false) {
+        work("Checking Wi-Fi printer…", {
+            if ("://" in address) {
+                val target = IppClient(address)
+                target to target.info()
+            } else {
+                val ip = requireNotNull(privateIpv4(address)) { "Enter a local IPv4 address or an IPP URL." }
+                listOf("/ipp/print", "/ipp", "/").firstNotNullOfOrNull { path ->
+                    runCatching { IppClient("ipp://$ip:631$path", timeout = 2500).let { it to it.info() } }.getOrNull()
+                } ?: error("No IPP printer responded. Check the address and Wi-Fi connection.")
+            }
+        }) { (detected, profile) ->
+            val target = IppClient(detected.endpoint.toASCIIString())
             printer = target
             printerProfile = profile
-            directOutput = true
+            outputRoute = "wifi"
             val key = "tray:" + target.endpoint.toASCIIString()
             val saved = prefs.getString(key, null)
             tray = saved?.takeIf(profile.trays::contains)
-            prefs.edit().putString("printerAddress", target.endpoint.toASCIIString()).putBoolean("directPrinter", true).apply()
+            prefs.edit().putString("printerAddress", target.endpoint.toASCIIString()).putString("outputRoute", "wifi").apply()
             rebuild()
-            showStatus(when {
-                saved != null && tray == null -> "Saved paper source is unavailable. Using printer default."
-                "application/pdf" !in profile.formats && profile.raster(options) == null -> "${profile.name} requires Android printing for documents."
-                else -> "${profile.name} · ${profile.status}"
-            })
-            ready?.invoke()
+            showStatus(if (saved != null && tray == null) "Saved paper source is unavailable. Using printer default."
+                else "${profile.name} · ${profile.status}")
+            if (printAfter) submitDirect()
+        }
+    }
+
+    private fun connectPc(address: String, chosen: String?, printAfter: Boolean) {
+        work("Connecting to Windows PC Print…", {
+            val target = PcPrint(address)
+            target to target.info(chosen)
+        }) { (target, profile) ->
+            if (chosen == null && profile.names.size > 1) {
+                choose("Windows printer on ${profile.server}", profile.names, profile.names.indexOf(profile.default)) {
+                    connectPc(target.address, profile.names[it], printAfter)
+                }
+                return@work
+            }
+            if (profile.selected == null) return@work showStatus("The PC has no available Windows printer.")
+            pc = target
+            pcProfile = profile
+            pcTray = prefs.getString("pcTray:${target.address}:${profile.selected}", null)
+                ?.takeIf { id -> profile.trays.any { it.id == id } }
+            outputRoute = "pc"
+            prefs.edit().putString("pcAddress", target.address).putString("pcPrinter:${target.address}", profile.selected)
+                .putString("outputRoute", "pc").apply()
+            rebuild()
+            showStatus(profile.problem ?: profile.label)
+            if (printAfter) submitPc()
+        }
+    }
+
+    private fun choosePcTray() {
+        val target = pc ?: return
+        val profile = pcProfile ?: return
+        choose("Windows paper source", listOf("Printer default") + profile.trays.map(PcTray::name),
+            profile.trays.indexOfFirst { it.id == pcTray } + 1) {
+            pcTray = profile.trays.getOrNull(it - 1)?.id
+            prefs.edit().putString("pcTray:${target.address}:${profile.selected}", pcTray).apply()
+            rebuild()
+        }
+    }
+
+    private fun submitPc() {
+        val target = pc ?: return configurePrinter(pcMode = true, printAfter = true)
+        val profile = pcProfile ?: return
+        val request = job
+        val source = pcTray
+        confirmPrint(profile.label, request, profile.trays.firstOrNull { it.id == source }?.name) {
+            work("Sending prepared PDF to Windows…", {
+                val current = target.info(profile.selected)
+                require(source == null || current.trays.any { it.id == source }) { "The selected paper source is unavailable." }
+                val margins = pcMargins(current)
+                val plan: (Int) -> Side = { request.layout.plan(it, mediaMargins = { margins }) }
+                val file = File.createTempFile("pcprint-", ".pdf", cacheDir)
+                try {
+                    file.outputStream().buffered().use {
+                        writePdf(request, it, (0 until request.layout.sideCount).asSequence(), plan)
+                    }
+                    val result = target.print(file, request, current.selected, source)
+                    val saved = runCatching { saveSnapshot(request, plan(0), current.selected,
+                        current.trays.firstOrNull { it.id == source }?.name) }.isSuccess
+                    result to saved
+                } finally { file.delete() }
+            }) { (result, saved) ->
+                val state = if (result.printed) "Sent to the Windows printer." else "Queued on the PC."
+                showStatus(listOfNotNull(state, result.warning, "Snapshot saved.".takeIf { saved }).joinToString(" "))
+            }
         }
     }
 
@@ -976,56 +1110,35 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun plannedSide(request: Job, side: Int, profile: IppProfile?, source: String?): Side =
-        request.layout.plan(side, mediaMargins = profile?.media(request.options.paper, source)?.let { media ->
-            { landscape -> media.printable(landscape) }
+    private fun plannedSide(request: Job, side: Int, profile: IppProfile?, source: String?, fixed: Margins? = null): Side =
+        request.layout.plan(side, mediaMargins = { landscape ->
+            fixed ?: profile?.media(request.options.paper, source)?.printable(landscape)
         })
 
     private fun submitDirect() {
-        val target = printer
-        val profile = printerProfile
-        if (target == null || profile == null) {
-            val saved = prefs.getString("printerAddress", null)
-            if (saved == null) configurePrinter() else connectPrinter(saved) { submitDirect() }
-            return
-        }
-        if ("application/pdf" !in profile.formats && profile.raster(options) == null) {
-            AlertDialog.Builder(this).setTitle(profile.name)
-                .setMessage("This printer needs the Android print service to convert PDF output.")
-                .setNegativeButton("Cancel", null).setPositiveButton("Android Print") { _, _ ->
-                    submitAndroid(job)
-                }.show()
-            return
-        }
+        val target = printer ?: return configurePrinter(printAfter = true)
+        val profile = printerProfile ?: return
         val request = job
         val source = tray
-        AlertDialog.Builder(this).setTitle("Print on ${profile.name}?")
+        confirmPrint(profile.name, request, source) {
+            work("Sending directly to the Wi-Fi printer…", {
+                val current = target.info()
+                val plan: (Int) -> Side = { plannedSide(request, it, current, source) }
+                val ids = wifiPrint(target, current, request, source, cacheDir, plan)
+                ids.forEach { prefs.edit().putBoolean("ippJob:${target.endpoint}:$it", true).apply() }
+                val saved = runCatching { saveSnapshot(request, plan(0), current.name, source) }.isSuccess
+                ids to saved
+            }) { (ids, saved) ->
+                val number = ids.singleOrNull()?.let { " #$it" }.orEmpty()
+                showStatus("Print job$number submitted. " + if (saved) "Snapshot saved." else "Snapshot could not be saved.")
+            }
+        }
+    }
+
+    private fun confirmPrint(destination: String, request: Job, source: String?, send: () -> Unit) {
+        AlertDialog.Builder(this).setTitle("Print on $destination?")
             .setMessage("${request.layout.sideCount} sides · ${request.copies} copies · ${source ?: "Printer default"}")
-            .setNegativeButton("Cancel", null).setPositiveButton("Print") { _, _ ->
-                work("Sending print job…", {
-                    val current = target.info()
-                    val raster = if ("application/pdf" in current.formats) null else
-                        current.raster(request.options) ?: error("Use Android printing for this printer and layout.")
-                    val file = File.createTempFile("ipp-", if (raster == null) ".pdf" else ".pwg", cacheDir)
-                    try {
-                        file.outputStream().buffered().use { output ->
-                            val plan: (Int) -> Side = { plannedSide(request, it, current, source) }
-                            if (raster == null) writePdf(request, output, (0 until request.layout.sideCount).asSequence(), plan)
-                            else PwgRaster.write(request, raster, output, plan)
-                        }
-                        val id = target.print(file, request, current, source, if (raster == null) "application/pdf" else "image/pwg-raster")
-                        if (id != null) prefs.edit().putBoolean("ippJob:${target.endpoint}:$id", true).apply()
-                        id to runCatching {
-                            saveSnapshot(request, plannedSide(request, 0, current, source), current.name, source)
-                        }.isSuccess
-                    } finally {
-                        file.delete()
-                    }
-                }) { (id, saved) ->
-                    val number = id?.let { " #$it" }.orEmpty()
-                    showStatus("Print job$number submitted. " + if (saved) "Snapshot saved." else "Snapshot could not be saved.")
-                }
-            }.show()
+            .setNegativeButton("Cancel", null).setPositiveButton("Print") { _, _ -> send() }.show()
     }
 
     private fun printerMaintenance(anchor: View) {
@@ -1033,45 +1146,68 @@ class MainActivity : Activity() {
         val address = profile?.web ?: printer?.endpoint?.let {
             java.net.URI(if (it.scheme == "ipps") "https" else "http", null, it.host, -1, "/", null, null).toString()
         }
-        val actions = mutableListOf<Pair<String, () -> Unit>>("Android printing settings" to { openPrintSettings() })
-        if (address != null) actions.add(0, "Open printer web controls" to {
+        val actions = mutableListOf<Pair<String, () -> Unit>>("Printers…" to { printerMenu() })
+        if (outputRoute == "pc") actions.add(0, "PC Print status and log" to { pcScreen() })
+        if (directOutput && address != null) actions.add(0, "Open printer web controls" to {
             runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(address))) }
                 .onFailure { showStatus("No browser is available to open printer controls.") }
         })
         popup(anchor, actions)
     }
 
-    private fun openPrintSettings() {
-        runCatching { startActivity(Intent(android.provider.Settings.ACTION_PRINT_SETTINGS)) }
-            .onFailure { showStatus("Open Printing in Android Settings.") }
+    private fun pcScreen() {
+        val target = pc ?: return printerMenu()
+        printerQuery(target::screen) { text ->
+            AlertDialog.Builder(this).setTitle("PC Print status").setMessage(text)
+                .setNegativeButton("Close", null).setPositiveButton("Refresh") { _, _ -> pcScreen() }.show()
+        }
     }
 
     private fun printQueue() {
-        val target = printer.takeIf { directOutput }
-        if (target != null) {
-            work("Loading printer queue…", target::jobs) { jobs ->
-                showStatus("Ready")
-                if (jobs.isEmpty()) return@work emptyQueue()
-                choose("Printer queue", jobs.map { "#${it.id} · ${it.name} · ${it.status}" }) { index ->
-                    val item = jobs[index]
-                    val ours = prefs.getBoolean("ippJob:${target.endpoint}:${item.id}", false) && item.name == "NicePrint"
-                    if (item.active && ours) confirmCancel { work("Cancelling print job…", { target.cancel(item.id) }) {
-                        showStatus("Cancel request sent.")
-                    } }
+        val pcTarget = pc.takeIf { outputRoute == "pc" }
+        if (pcTarget != null) {
+            printerQuery(pcTarget::queue) { queue ->
+                val entries = queue.waiting.map { "${it.title} · ${it.printer}" }.toTypedArray()
+                val message = listOfNotNull(queue.current?.let { "Printing now · $it" },
+                    queue.recent.takeIf { it.isNotEmpty() }?.joinToString("\n", "Recent\n"))
+                    .joinToString("\n\n").ifBlank { "No active print jobs." }
+                val dialog = AlertDialog.Builder(this).setTitle("Windows print queue")
+                    .setNegativeButton("Close", null).setNeutralButton("Refresh") { _, _ -> printQueue() }
+                if (entries.isEmpty()) dialog.setMessage(message)
+                else {
+                    dialog.setItems(entries) { _, position ->
+                        confirmCancel { printerQuery({ pcTarget.cancel(queue.waiting[position].id) }, ::showStatus) }
+                    }.setPositiveButton("Recent and current") { _, _ ->
+                        AlertDialog.Builder(this).setTitle("PC Print activity").setMessage(message)
+                            .setPositiveButton("OK", null).show()
+                    }
                 }
+                dialog.show()
             }
             return
         }
-        val jobs = getSystemService(PrintManager::class.java)?.printJobs.orEmpty()
-        if (jobs.isEmpty()) return emptyQueue()
-        choose("Android print queue", jobs.map {
-            it.info.label + " · " + when {
-                it.isCompleted -> "Completed"; it.isCancelled -> "Cancelled"; it.isFailed -> "Failed"
-                it.isBlocked -> "Blocked"; it.isStarted -> "Printing"; it.isQueued -> "Queued"; else -> "Preparing"
+        val target = printer.takeIf { directOutput } ?: return printerMenu()
+        printerQuery(target::jobs) { jobs ->
+            if (jobs.isEmpty()) return@printerQuery emptyQueue()
+            choose("Wi-Fi print queue", jobs.map { "#${it.id} · ${it.name} · ${it.status}" }) { index ->
+                val item = jobs[index]
+                val ours = prefs.getBoolean("ippJob:${target.endpoint}:${item.id}", false) && item.name == "NicePrint"
+                if (item.active && ours) confirmCancel {
+                    printerQuery({ target.cancel(item.id) }) { showStatus("Cancel request sent.") }
+                }
             }
-        }) { position ->
-            val entry = jobs[position]
-            if (entry.isQueued || entry.isStarted || entry.isBlocked) confirmCancel { entry.cancel(); showStatus("Cancel request sent.") }
+        }
+    }
+
+    private fun <T> printerQuery(task: () -> T, success: (T) -> Unit) {
+        if (editorClosing || isDestroyed) return
+        printerQueries.execute {
+            val result = runCatching(task)
+            runOnUiThread {
+                if (!isDestroyed && !editorClosing) result.fold(success) {
+                    showStatus(it.message ?: "Could not contact the printer.")
+                }
+            }
         }
     }
 
@@ -1083,29 +1219,6 @@ class MainActivity : Activity() {
     private fun confirmCancel(action: () -> Unit) {
         AlertDialog.Builder(this).setTitle("Cancel this print job?")
             .setNegativeButton("Keep", null).setPositiveButton("Cancel job") { _, _ -> action() }.show()
-    }
-
-    private fun watchPrint(print: PrintJob, request: Job, adapter: Printer, remaining: Int = 600) {
-        if (isDestroyed || remaining <= 0) return
-        if (print.isCancelled || print.isFailed) return
-        if (print.isQueued || print.isStarted || print.isCompleted || print.isBlocked) {
-            val id = print.id ?: return
-            val info = print.info
-            val actualCopies = info.copies.coerceIn(1, 99)
-            val attributes = info.attributes
-            val destination = info.printerId?.localId
-            if (backgroundPrints.add(id)) disk.execute {
-                val result = runCatching {
-                    saveSnapshot(observedPrintJob(request, attributes, actualCopies), adapter.plan(0, attributes), destination)
-                }
-                runOnUiThread {
-                    if (!isDestroyed) showStatus(if (result.isSuccess) "Print submitted. Snapshot saved."
-                        else "Print submitted. Snapshot could not be saved.")
-                }
-            }
-            return
-        }
-        paper.postDelayed({ watchPrint(print, request, adapter, remaining - 1) }, 750)
     }
 
     private fun export(png: Boolean) {
@@ -1189,25 +1302,10 @@ class MainActivity : Activity() {
         disk.execute {
             val result = runCatching(task)
             runOnUiThread {
-                if (isDestroyed) return@runOnUiThread
+                if (editorClosing || isDestroyed) return@runOnUiThread
                 busy = false
                 result.fold(success) { showStatus(it.message ?: "Operation failed") }
                 nextTask()
-            }
-        }
-    }
-
-    private fun persistWorkspace(accepted: List<Capture> = emptyList()) {
-        val state = WorkspaceState(job, index, selected, paper.zoom, tab)
-        disk.execute {
-            runCatching {
-                workspaceStore.save(state)
-                accepted.forEach {
-                    val done = File(it.marker.parentFile, it.marker.nameWithoutExtension + ".done")
-                    if (it.marker.exists()) check(it.marker.renameTo(done)) { "Could not acknowledge captured document." }
-                }
-            }.onFailure {
-                runOnUiThread { if (!isDestroyed) showStatus("Could not save the active workspace.") }
             }
         }
     }
@@ -1218,17 +1316,21 @@ class MainActivity : Activity() {
     }
 
     private fun processCapturedJobs() {
-        if (!capturePending || busy || isDestroyed || paper.adjustingPage) return
+        if (!capturePending || busy || editorClosing || isDestroyed || paper.adjustingPage) return
         capturePending = false
         busy = true
         val existing = pages.map(Page::file).toHashSet()
         disk.execute {
             val incoming = captureInbox.pending().map { capture ->
-                capture to if (capture.pdf in existing) Result.success(emptyList())
-                    else runCatching { openPages(capture.pdf, capture.title) }
+                val copy = File(workspace, capture.pdf.name)
+                capture to if (copy in existing) Result.success(emptyList())
+                    else runCatching {
+                        capture.pdf.copyTo(copy, overwrite = true)
+                        openPages(copy, capture.title)
+                    }.onFailure { copy.delete() }
             }
             runOnUiThread {
-                if (isDestroyed) return@runOnUiThread
+                if (editorClosing || isDestroyed) return@runOnUiThread
                 busy = false
                 if (paper.adjustingPage) {
                     capturePending = true
@@ -1239,10 +1341,12 @@ class MainActivity : Activity() {
                 if (received.isNotEmpty()) {
                     pages = pages + received
                     removed = null
-                    rebuild(persist = false)
+                    rebuild()
                     showStatus("Captured ${received.size} pages")
                 }
-                if (accepted.isNotEmpty()) persistWorkspace(accepted.map { it.first })
+                if (accepted.isNotEmpty()) disk.execute {
+                    accepted.forEach { (capture, _) -> runCatching { captureInbox.acknowledge(capture) } }
+                }
                 if (incoming.size != accepted.size) showStatus("A captured PDF could not be opened.")
                 (getSystemService(android.app.NotificationManager::class.java))
                     .cancel(CaptureInbox.NOTIFICATION_ID)

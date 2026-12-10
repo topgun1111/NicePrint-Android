@@ -208,7 +208,7 @@ internal data class IppJob(val id: Int, val name: String, val state: Int) {
     val active get() = state in 3..6
 }
 
-internal class IppClient(address: String) {
+internal class IppClient(address: String, private val timeout: Int = 7000) {
     val endpoint: URI = URI(address.trim()).let {
         require(it.scheme in listOf("ipp", "ipps") && !it.host.isNullOrBlank() && it.rawUserInfo == null &&
             it.rawQuery == null && it.rawFragment == null && (it.port == -1 || it.port in 1..65535)) {
@@ -258,7 +258,7 @@ internal class IppClient(address: String) {
 
     fun print(file: File, job: Job, profile: IppProfile, tray: String?, format: String = "application/pdf"): Int? {
         require(profile.accepting) { "The printer is not accepting jobs." }
-        require(format in profile.formats) { "This printer requires the Android print service for its document format." }
+        require(format in profile.formats || (format == "application/pdf" && profile.formats.isEmpty())) { "This printer does not accept the rendered document format." }
         require(job.copies <= profile.maxCopies) { "The printer supports up to ${profile.maxCopies} copies." }
         require(profile.papers.isEmpty() || job.options.paper in profile.papers) { "The selected paper is unavailable." }
         require(tray == null || tray in profile.trays) { "The selected paper source is no longer available." }
@@ -314,8 +314,8 @@ internal class IppClient(address: String) {
         val request = IppWire.encode(operation, id, groups)
         val connection = transport.toURL().openConnection(Proxy.NO_PROXY) as HttpURLConnection
         try {
-            connection.connectTimeout = 7000
-            connection.readTimeout = 12000
+            connection.connectTimeout = timeout
+            connection.readTimeout = if (file == null) timeout else 30000
             connection.instanceFollowRedirects = false
             connection.requestMethod = "POST"
             connection.setRequestProperty("Content-Type", "application/ipp")
