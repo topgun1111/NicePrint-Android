@@ -1,0 +1,84 @@
+name: Release Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version, for example 0.2.0'
+        required: true
+        type: string
+      provision_signing:
+        description: 'Create the permanent key using the one-time provisioning secret'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: niceprint-android-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v5
+      - uses: android-actions/setup-android@v4
+        with:
+          cmdline-tools-version: 11076708
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+      - name: Validate release version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_ENV"
+          import os, re
+          version = os.environ["INPUT_VERSION"]
+          if not re.fullmatch(r'(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})', version):
+              raise SystemExit("Use a major.minor.patch version.")
+          major, minor, patch = map(int, version.split("."))
+          code = major * 1000000 + minor * 1000 + patch
+          if not 1 <= code <= 2100000000:
+              raise SystemExit("The Android version code is out of range.")
+          print(f"NICEPRINT_VERSION_NAME={version}\nNICEPRINT_VERSION_CODE={code}")
+          PY
+          gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' > "$RUNNER_TEMP/released-tags"
+          python3 - <<'PY'
+          import os, pathlib, re
+          new = tuple(map(int, os.environ["INPUT_VERSION"].split(".")))
+          for tag in (pathlib.Path(os.environ["RUNNER_TEMP"]) / "released-tags").read_text().splitlines():
+              if re.fullmatch(r"v\d+\.\d+\.\d+", tag) and tuple(map(int, tag[1:].split("."))) >= new:
+                  raise SystemExit("This version must be newer than all existing stable releases.")
+          PY
+      - name: Verify and build
+        run: ./gradlew testDebugUnitTest lintRelease assembleRelease
+      - name: Prepare permanent signing material
+        env:
+          NICEPRINT_SIGNING_BUNDLE: ${{ secrets.NICEPRINT_SIGNING_BUNDLE }}
+          NICEPRINT_PROVISION_TOKEN: ${{ secrets.NICEPRINT_PROVISION_TOKEN }}
+          NICEPRINT_PROVISION_SIGNING: ${{ inputs.provision_signing }}
+        run: bash scripts/android-signing.sh prepare
+      - name: Sign and verify APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash scripts/android-signing.sh sign
+      - name: Publish signed release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v$NICEPRINT_VERSION_NAME" release/NicePrint-Android.apk release/SHA256SUMS.txt             --target "$GITHUB_SHA" --title "NicePrint Android $NICEPRINT_VERSION_NAME" --generate-notes --latest

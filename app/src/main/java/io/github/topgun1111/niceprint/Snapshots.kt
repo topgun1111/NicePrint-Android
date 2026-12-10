@@ -21,7 +21,7 @@ internal object Snapshots {
     fun save(job: Job, folder: File): File {
         folder.mkdirs()
         val files = job.pages.map(Page::file).distinct()
-        val suffixes = files.map { "." + it.extension }
+        val suffixes = files.map { if (it.extension == "webp") ".png" else "." + it.extension }
         require(suffixes.all { it in extensions }) { "Invalid snapshot file type" }
         val settings = job.options
         fun grid(grid: Grid) = JSONObject().put("Columns", grid.columns).put("Rows", grid.rows)
@@ -74,7 +74,13 @@ internal object Snapshots {
                 zip.closeEntry()
                 files.forEachIndexed { index, file ->
                     zip.putNextEntry(ZipEntry("source-" + index + suffixes[index]))
-                    file.inputStream().use { it.copyTo(zip) }
+                    if (file.extension == "webp") {
+                        val image = checkNotNull(BitmapFactory.decodeFile(file.path)) { "Could not read the snapshot image." }
+                        try { check(image.compress(Bitmap.CompressFormat.PNG, 100, zip)) }
+                        finally { image.recycle() }
+                    } else {
+                        file.inputStream().use { it.copyTo(zip) }
+                    }
                     zip.closeEntry()
                 }
             }
@@ -91,7 +97,12 @@ internal object Snapshots {
             return ZipFile(file).use { zip ->
                 val manifestEntry = checkNotNull(zip.getEntry("job.json")) { "Snapshot manifest is missing" }
                 require(manifestEntry.size in 1..8_000_000) { "Invalid snapshot manifest size" }
-                val data = zip.getInputStream(manifestEntry).bufferedReader().use { JSONObject(it.readText()) }
+                val data = zip.getInputStream(manifestEntry).use { stream ->
+                    val bytes = ByteArray(manifestEntry.size.toInt())
+                    java.io.DataInputStream(stream).readFully(bytes)
+                    require(stream.read() == -1) { "Snapshot manifest exceeds its declared size" }
+                    JSONObject(bytes.toString(Charsets.UTF_8))
+                }
                 require(data.getInt("Version") == 1) { "Unsupported snapshot version" }
                 val suffixes = data.getJSONArray("Extensions")
                 require(suffixes.length() in 1..1000) { "Invalid snapshot source count" }

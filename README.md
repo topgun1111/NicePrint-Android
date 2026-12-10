@@ -2,7 +2,7 @@
 
 NicePrint Android is a standalone Android port of [NicePrint for Windows](https://github.com/topgun1111/NicePrint). The goal is the same classic print workspace and the same printed result from the same job. Match the Windows interface on wide screens and adapt the same controls to narrow touch screens.
 
-**Status:** First Android working copy. It implements the classic workspace, document import, layout preview, page editing, PDF and PNG export, Android print submission, and editable snapshots with Recent Prints.
+**Status:** Android 0.2 adds the user-enabled NicePrint virtual printer, session recovery, printer controls for compatible IPP/IPPS devices, thumbnail access through Android Files, and verified GitHub APK updates.
 
 ## Build the working copy
 
@@ -10,7 +10,20 @@ Use JDK 17 and the Android SDK with platform 35. Run `./gradlew testDebugUnitTes
 
 The first copy uses Kotlin and Android Views with a custom paper canvas. This keeps the classic controls and print workspace lightweight. Try PDF and image import, 2-up or custom duplex, long-press on a page, and **Save as PDF**. Recent Prints is in the main menu. The copies setting applies to PDF export. Set physical copies in Android's print dialog.
 
-Virtual-printer intake, vendor tray and maintenance controls, physical Brother validation, and production signing and updates are future work. The system print dialog applies one media orientation to a job. Use explicit PDF export when you need to preserve mixed side orientations.
+### Printing and snapshots
+
+- Use **Menu → Enable NicePrint printer** and enable the service in Android Printing settings. Choose NicePrint in another app’s Print dialog to capture pages into the active job. Tap the capture notification or reopen NicePrint to collect a finished job. Choose a physical destination when printing the edited pages.
+- **Menu → Printers** connects to a local printer with an IPP or IPPS address. Use an explicit local numeric address for cleartext IPP, for example `ipp://192.168.1.25/ipp/print`. Use IPPS for encrypted transport. The app reads supported paper sizes, trays, duplex edges, and available printable margins. The printer toolbar opens reported web controls or Android Printing settings. Queue information and cancellation depend on the selected print route and device.
+- Direct printing supports PDF and compatible PWG Raster printers. The Android print dialog covers other formats via the installed print service and applies one media orientation to a job. Export a PDF to preserve mixed side orientations. Physical Brother output, tray and maintenance behavior require a real printer test.
+- **Recent Prints** opens editable archives with covers. Android Files also has a NicePrint location with thumbnails. NicePrint reads and writes Windows version 1 snapshots. External file managers decide which thumbnails they display.
+
+### Release maintenance
+
+The manual **Release Android APK** workflow signs the stable package and publishes an APK and its SHA-256 checksum in GitHub Releases. It checks the permanent signer against the prior stable release. Stable APKs install separately from the original debug package. The update button checks the release, APK checksum, version, app ID, and signing certificate before invoking Android’s installer.
+
+For initial signing only, put a short-lived fine-grained GitHub token scoped to this repository with **Secrets: Read and write** in the repository secret `NICEPRINT_PROVISION_TOKEN`. Run the release workflow from `main` with provisioning enabled. The workflow generates the key in GitHub Actions, stores `NICEPRINT_SIGNING_BUNDLE`, and removes the one-time secret. Later releases use the stored bundle with provisioning disabled. Keep the bundle for the life of this application ID.
+
+The Android CI workflow covers layout and IPP protocol tests, lint, debug compilation, and an emulator smoke test for the workspace, preview colors, exported PDF, snapshot rendering and recovery, and capture spool.
 
 **Windows baseline:** [`768e1794`, preview 0.1.39](https://github.com/topgun1111/NicePrint/tree/768e179490f803f1e1d3ff8cb07c3c44418caeee). This includes editable snapshots, embedded thumbnails, and faster wheel navigation.
 
@@ -24,7 +37,7 @@ Use Kotlin and Android Views for the initial app and plain Kotlin for the layout
 | Document intake and workspace | `PreviewDocument.cs`, `CaptureInbox.cs`, `VirtualPrinterTask.cs` | System file picker, Open with, single and multiple Share to NicePrint, and a durable incoming-job queue. Stage local copies before adding pages and isolate failed imports. Add system virtual-printer capture in a later slice. |
 | Rendering and export | `SheetRenderer.cs`, `PageThumbnail.cs` | Native PDF and image decoding with bounded caches. Use the same placement and compositing rules for the preview, sheet PNG, snapshot cover, PDF export, and print. Keep preview resolution separate from output resolution. |
 | Workspace and interaction | `PreviewWindow.Classic.cs`, `PreviewWindow.Resize.cs`, `SideWheelNavigator.cs` | Classic Android controls and a custom paper canvas using the Windows palette, spacing, toolbar and tabs as the reference. Support touch plus mouse, wheel, and keyboard. |
-| Printing and printer controls | `PhysicalPrinter.cs`, `PreviewWindow.PrinterUi.cs` | Android print adapter plus a printer capability interface. Provide system print and PDF first. Evaluate direct IPP or a vendor-supported path where necessary for tray and maintenance parity. |
+| Printing and printer controls | `PhysicalPrinter.cs`, `PreviewWindow.PrinterUi.cs` | Android print adapter plus a printer capability interface. Android system print and direct PDF or PWG Raster over IPP. Read printer-reported trays and expose available web controls. |
 | Snapshots and settings | `PrintSnapshot.cs`, `PreviewWindow.Snapshots.cs`, Windows thumbnail provider | Read and write the Windows version 1 archive. Add a thumbnail history, Open with, export to user-selected storage, and settings for the last layout and supported output choices. |
 | Distribution | Windows preview workflow and updater | Android-only CI, emulator smoke tests, and signed APK releases once release setup is authorized. Keep one application ID and signing key for upgrades. |
 

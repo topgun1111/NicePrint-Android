@@ -38,24 +38,52 @@ internal fun displayName(resolver: ContentResolver, uri: Uri): String =
 
 internal fun importPages(resolver: ContentResolver, uri: Uri, dir: File): List<Page> {
     val name = displayName(resolver, uri)
-    val mime = resolver.getType(uri)
-    val extension = name.substringAfterLast('.', "").lowercase().ifEmpty {
-        when (mime) {
-            "application/pdf" -> "pdf"
-            "image/jpeg" -> "jpg"
-            "image/bmp", "image/x-ms-bmp" -> "bmp"
-            else -> "png"
-        }
-    }
-    val file = File(dir, "${UUID.randomUUID()}." + extension.takeIf { it in listOf("pdf", "png", "jpg", "jpeg", "bmp", "webp") }.orEmpty())
+    val pending = File(dir, UUID.randomUUID().toString() + ".import")
+    var portable: File? = null
     try {
         checkNotNull(resolver.openInputStream(uri)) { "Cannot open " + name }.use { source ->
-            file.outputStream().use { destination -> source.copyTo(destination) }
+            pending.outputStream().buffered().use { destination -> copyDocument(source, destination) }
         }
-        return openPages(file, name)
+        val type = portableExtension(pending)
+        val target = File(dir, pending.nameWithoutExtension + (type ?: ".png"))
+        portable = target
+        if (type != null) check(pending.renameTo(target)) { "Could not stage imported document." }
+        else normalizeImage(pending, target)
+        return openPages(target, name)
     } catch (error: Exception) {
-        file.delete()
+        portable?.delete()
         throw error
+    } finally {
+        pending.delete()
+    }
+}
+
+private fun portableExtension(file: File): String? {
+    val header = ByteArray(8)
+    val count = file.inputStream().use { it.read(header) }
+    return when {
+        count >= 5 && header.copyOf(5).contentEquals("%PDF-".toByteArray()) -> ".pdf"
+        count == 8 && header.contentEquals(byteArrayOf(-119, 80, 78, 71, 13, 10, 26, 10)) -> ".png"
+        count >= 3 && header[0] == (-1).toByte() && header[1] == (-40).toByte() && header[2] == (-1).toByte() -> ".jpg"
+        count >= 2 && header[0] == 66.toByte() && header[1] == 77.toByte() -> ".bmp"
+        else -> null
+    }
+}
+
+private fun normalizeImage(source: File, destination: File) {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(source.path, bounds)
+    require(bounds.outWidth > 0 && bounds.outHeight > 0) { "Unsupported image or PDF." }
+    var sample = 1
+    val pixels = bounds.outWidth.toLong() * bounds.outHeight
+    while (pixels / sample / sample > 16_000_000) sample *= 2
+    val image = checkNotNull(BitmapFactory.decodeFile(source.path, BitmapFactory.Options().apply {
+        inSampleSize = sample
+    })) { "Could not decode the image." }
+    try {
+        destination.outputStream().use { check(image.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+    } finally {
+        image.recycle()
     }
 }
 
@@ -185,10 +213,14 @@ internal fun Box.rect() = RectF(x, y, x + w, y + h)
 internal fun previewBitmap(job: Job, side: Side): Bitmap {
     val scale = min(2f, 1200f / max(side.size.w, side.size.h))
     val bitmap = Bitmap.createBitmap((side.size.w * scale).roundToInt(), (side.size.h * scale).roundToInt(), Bitmap.Config.ARGB_8888)
-    return bitmap.also {
-        val canvas = Canvas(it)
+    try {
+        val canvas = Canvas(bitmap)
         canvas.scale(scale, scale)
-        drawSide(canvas, job, side, scale, false)
+        drawSide(canvas, job, side, scale, false) { Thread.currentThread().isInterrupted }
+        return bitmap
+    } catch (error: Throwable) {
+        bitmap.recycle()
+        throw error
     }
 }
 

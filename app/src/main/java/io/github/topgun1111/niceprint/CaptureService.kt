@@ -46,6 +46,7 @@ internal class CaptureInbox(context: Context) {
         val key = MessageDigest.getInstance("SHA-256").digest(id.toByteArray()).joinToString("") { "%02x".format(it) }
         val pdf = File(directory, "$key.pdf")
         val marker = File(directory, "$key.pending")
+        if (File(directory, "$key.done").isFile && pdf.isFile) return Capture(pdf, marker, title)
         if (!pdf.isFile) {
             val header = ByteArray(5)
             java.io.DataInputStream(source).readFully(header)
@@ -56,10 +57,7 @@ internal class CaptureInbox(context: Context) {
                 check(!cancelled()) { "Print capture cancelled" }
             }
         }
-        if (cancelled()) {
-            pdf.delete()
-            error("Print capture cancelled")
-        }
+        check(!cancelled()) { "Print capture cancelled" }
         atomicWrite(marker) { it.write(title.take(160).ifBlank { "Captured print" }.toByteArray()) }
         return Capture(pdf, marker, title)
     }
@@ -156,7 +154,7 @@ class CaptureService : PrintService() {
                 active.remove(id)
                 when {
                     state.cancelled.get() -> {
-                        result.getOrNull()?.let { it.marker.delete(); it.pdf.delete() }
+                        result.getOrNull()?.marker?.delete()
                         job.cancel()
                     }
                     result.isSuccess -> {

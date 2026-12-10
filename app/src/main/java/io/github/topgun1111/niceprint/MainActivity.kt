@@ -19,11 +19,17 @@ import java.io.File
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
+import kotlin.math.roundToInt
 
 class MainActivity : Activity() {
     private val disk = Executors.newSingleThreadExecutor()
     private val rendering = Executors.newSingleThreadExecutor()
     private var previewTask: Future<*>? = null
+    private var prefetchTask: Future<*>? = null
+    private val thumbnailWorker = Executors.newSingleThreadExecutor()
+    private val thumbnails = android.util.LruCache<Triple<File, Int, Int>, Bitmap>(72)
+    private var draftPage: Page? = null
+    private var noteDraft: String? = null
     private var renderGeneration = 0
     private val previews = android.util.LruCache<Int, Bitmap>(4)
     private val workspace by lazy { File(filesDir, "workspace").apply { mkdirs() } }
@@ -129,6 +135,8 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         previewTask?.cancel(true)
+        prefetchTask?.cancel(true)
+        thumbnailWorker.shutdownNow()
         rendering.shutdownNow()
         disk.shutdown()
         super.onDestroy()
@@ -358,19 +366,45 @@ class MainActivity : Activity() {
             override fun getItemId(position: Int) = position.toLong()
             override fun getView(position: Int, view: View?, parent: android.view.ViewGroup): View {
                 val page = getItem(position)
-                return (view as? TextView ?: label("", 13f).apply {
-                    minHeight = dp(42)
-                    setPadding(dp(8), dp(4), dp(8), dp(4))
-                }).apply {
-                    text = "${position + 1}. ${page.name}" + if (page.pdf) " · page ${page.number + 1}" else ""
-                    setBackgroundColor(if (position == active) 0xffdce7f1.toInt() else Color.TRANSPARENT)
-                }
+                val row = (view as? LinearLayout ?: LinearLayout(this@MainActivity).apply {
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(6), dp(3), dp(6), dp(3))
+                    addView(ImageView(context).apply { importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO },
+                        LinearLayout.LayoutParams(dp(37), dp(44)))
+                    addView(label("", 13f).apply { setPadding(dp(6), 0, 0, 0) }, LinearLayout.LayoutParams(0, -2, 1f))
+                })
+                (row.getChildAt(1) as TextView).text = "${position + 1}. ${page.name}" +
+                    if (page.pdf) " · page ${page.number + 1}" else ""
+                row.setBackgroundColor(if (position == active) 0xffdce7f1.toInt() else Color.TRANSPARENT)
+                bindThumbnail(row.getChildAt(0) as ImageView, page)
+                return row
             }
         }
         tabContents.addView(list)
         list.setOnItemClickListener { _, _, position, _ -> select(position, true) }
         list.setOnItemLongClickListener { _, _, position, _ -> pageMenu(position); true }
         if (active > 0) list.setSelection(active)
+    }
+
+    private fun bindThumbnail(view: ImageView, page: Page) {
+        val key = Triple(page.file, page.number, page.turns)
+        if (view.tag == key) return
+        view.tag = key
+        view.setImageDrawable(null)
+        thumbnails.get(key)?.let { view.setImageBitmap(it); return }
+        thumbnailWorker.execute {
+            val bitmap = thumbnails.get(key) ?: runCatching {
+                val size = contentBox(page, Box(0f, 0f, 96f, 120f), Options())
+                val image = imageFor(page, size.w.roundToInt().coerceAtLeast(1), size.h.roundToInt().coerceAtLeast(1), false)
+                if (page.turns == 0) image else {
+                    val matrix = android.graphics.Matrix().apply { postRotate(90f * page.turns) }
+                    Bitmap.createBitmap(image, 0, 0, image.width, image.height, matrix, true).also {
+                        if (it !== image) image.recycle()
+                    }
+                }
+            }.getOrNull()?.also { thumbnails.put(key, it) }
+            runOnUiThread { if (!isDestroyed && view.tag == key && bitmap != null) view.setImageBitmap(bitmap) }
+        }
     }
 
     private fun notesPanel(panel: LinearLayout) {
@@ -381,7 +415,15 @@ class MainActivity : Activity() {
             return
         }
         val input = EditText(this).apply {
-            setText(page.note)
+            setText(if (draftPage === page) noteDraft ?: page.note else page.note)
+            addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(text: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                override fun onTextChanged(text: CharSequence?, start: Int, before: Int, count: Int) {
+                    draftPage = page
+                    noteDraft = text?.toString()
+                }
+                override fun afterTextChanged(text: android.text.Editable?) = Unit
+            })
             filters = arrayOf(InputFilter.LengthFilter(120))
         }
         panel.addView(input)
@@ -389,6 +431,8 @@ class MainActivity : Activity() {
             val note = input.text.toString().replace('\n', ' ').trim()
             (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager)
                 .hideSoftInputFromWindow(input.windowToken, 0)
+            draftPage = null
+            noteDraft = null
             edit(selected) { it.copy(note = note) }
         }
     }
@@ -579,6 +623,7 @@ class MainActivity : Activity() {
 
     private fun render() {
         previewTask?.cancel(true)
+        prefetchTask?.cancel(true)
         val generation = ++renderGeneration
         val request = job
         val requested = index
@@ -588,10 +633,13 @@ class MainActivity : Activity() {
             paper.show(null)
             return
         }
-        val display = plannedSide(request, requested, printerProfile.takeIf { directOutput }, tray)
+        val profile = printerProfile.takeIf { directOutput }
+        val paperSource = tray
+        val display = plannedSide(request, requested, profile, paperSource)
         previews.get(requested)?.let {
             paper.show(it, display.size, display.slots)
             refreshSelection()
+            prefetch(request, requested, generation, profile, paperSource)
             return
         }
         paper.selection = null
@@ -605,12 +653,40 @@ class MainActivity : Activity() {
                         previews.put(requested, image)
                         paper.show(image, display.size, display.slots)
                         refreshSelection()
+                        prefetch(request, requested, generation, profile, paperSource)
                     } else image.recycle()
                 }
             } catch (error: Exception) {
                 runOnUiThread { if (generation == renderGeneration && !isDestroyed) showStatus(error.message ?: "Could not render side") }
             }
         }
+    }
+
+    private fun prefetch(request: Job, visible: Int, generation: Int, profile: IppProfile?, source: String?) {
+        val candidates = listOf(visible + 1, visible - 1).filter {
+            it in 0 until request.layout.sideCount && previews.get(it) == null
+        }
+        if (candidates.isEmpty()) return
+        prefetchTask = rendering.submit {
+            for (side in candidates) {
+                if (Thread.currentThread().isInterrupted) break
+                val image = runCatching { previewBitmap(request, plannedSide(request, side, profile, source)) }.getOrNull()
+                    ?: continue
+                runOnUiThread {
+                    if (!isDestroyed && generation == renderGeneration) previews.put(side, image) else image.recycle()
+                }
+            }
+        }
+    }
+
+    override fun onKeyDown(keyCode: Int, event: android.view.KeyEvent): Boolean {
+        if (currentFocus !is EditText) {
+            when (keyCode) {
+                android.view.KeyEvent.KEYCODE_PAGE_UP -> { moveSide(-1); return true }
+                android.view.KeyEvent.KEYCODE_PAGE_DOWN -> { moveSide(1); return true }
+            }
+        }
+        return super.onKeyDown(keyCode, event)
     }
 
     private fun showStatus(text: String) {
@@ -702,7 +778,7 @@ class MainActivity : Activity() {
                 val temporary = File(workspace, UUID.randomUUID().toString() + ".niceprint")
                 try {
                     checkNotNull(contentResolver.openInputStream(uri)).use { input ->
-                        temporary.outputStream().use { input.copyTo(it) }
+                        temporary.outputStream().buffered().use { copyDocument(input, it) }
                     }
                     Snapshots.load(temporary, workspace)
                 } finally { temporary.delete() }
@@ -880,7 +956,7 @@ class MainActivity : Activity() {
             rebuild()
             showStatus(when {
                 saved != null && tray == null -> "Saved paper source is unavailable. Using printer default."
-                "application/pdf" !in profile.formats -> "${profile.name} requires Android printing for documents."
+                "application/pdf" !in profile.formats && profile.raster(options) == null -> "${profile.name} requires Android printing for documents."
                 else -> "${profile.name} · ${profile.status}"
             })
             ready?.invoke()
@@ -911,7 +987,7 @@ class MainActivity : Activity() {
             if (saved == null) configurePrinter() else connectPrinter(saved) { submitDirect() }
             return
         }
-        if ("application/pdf" !in profile.formats) {
+        if ("application/pdf" !in profile.formats && profile.raster(options) == null) {
             AlertDialog.Builder(this).setTitle(profile.name)
                 .setMessage("This printer needs the Android print service to convert PDF output.")
                 .setNegativeButton("Cancel", null).setPositiveButton("Android Print") { _, _ ->
@@ -926,13 +1002,16 @@ class MainActivity : Activity() {
             .setNegativeButton("Cancel", null).setPositiveButton("Print") { _, _ ->
                 work("Sending print job…", {
                     val current = target.info()
-                    val file = File.createTempFile("ipp-", ".pdf", cacheDir)
+                    val raster = if ("application/pdf" in current.formats) null else
+                        current.raster(request.options) ?: error("Use Android printing for this printer and layout.")
+                    val file = File.createTempFile("ipp-", if (raster == null) ".pdf" else ".pwg", cacheDir)
                     try {
-                        file.outputStream().use { output ->
-                            writePdf(request, output, (0 until request.layout.sideCount).asSequence(),
-                                { plannedSide(request, it, current, source) })
+                        file.outputStream().buffered().use { output ->
+                            val plan: (Int) -> Side = { plannedSide(request, it, current, source) }
+                            if (raster == null) writePdf(request, output, (0 until request.layout.sideCount).asSequence(), plan)
+                            else PwgRaster.write(request, raster, output, plan)
                         }
-                        val id = target.print(file, request, current, source)
+                        val id = target.print(file, request, current, source, if (raster == null) "application/pdf" else "image/pwg-raster")
                         if (id != null) prefs.edit().putBoolean("ippJob:${target.endpoint}:$id", true).apply()
                         id to runCatching { saveSnapshot(request) }.isSuccess
                     } finally {
@@ -1114,7 +1193,10 @@ class MainActivity : Activity() {
         disk.execute {
             runCatching {
                 workspaceStore.save(state)
-                accepted.forEach { it.marker.delete() }
+                accepted.forEach {
+                    val done = File(it.marker.parentFile, it.marker.nameWithoutExtension + ".done")
+                    if (it.marker.exists()) check(it.marker.renameTo(done)) { "Could not acknowledge captured document." }
+                }
             }.onFailure {
                 runOnUiThread { if (!isDestroyed) showStatus("Could not save the active workspace.") }
             }

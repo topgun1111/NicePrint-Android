@@ -1,0 +1,119 @@
+package io.github.topgun1111.niceprint
+
+import android.app.Activity
+import android.app.Instrumentation
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.os.Bundle
+import java.io.File
+import java.util.UUID
+import java.util.zip.ZipFile
+
+class WorkspaceSmoke : Instrumentation() {
+    override fun onCreate(arguments: Bundle?) {
+        super.onCreate(arguments)
+        start()
+    }
+
+    override fun onStart() {
+        val results = Bundle()
+        try {
+            smoke()
+            results.putString("stream", "\nNICEPRINT_SMOKE_OK\n")
+            finish(Activity.RESULT_OK, results)
+        } catch (error: Throwable) {
+            results.putString("stream", "\n" + error.stackTraceToString() + "\n")
+            finish(Activity.RESULT_CANCELED, results)
+        }
+    }
+
+    private fun smoke() {
+        val context = targetContext
+        val screen = startActivitySync(Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        waitForIdleSync()
+        check(screen.window.decorView.isShown) { "Workspace did not open." }
+        val root = File(context.cacheDir, "smoke-" + UUID.randomUUID()).apply { mkdirs() }
+        try {
+            val pdf = File(root, "fixture.pdf")
+            val red = fixture(root, "red.png", Color.RED)
+            val blue = fixture(root, "blue.png", Color.BLUE)
+            val sourceJob = Job(openPages(red, "Red"), Options())
+            pdf.outputStream().use { writePdf(sourceJob, it, sequenceOf(0), { sourceJob.layout.plan(it) }) }
+            val input = openPages(pdf, "PDF") + openPages(blue, "Image")
+            val job = Job(input.mapIndexed { index, page -> if (index == 0) page.copy(note = "Fixture") else page },
+                Options(mode = Mode.ACROSS, borders = true))
+            val side = job.layout.plan(0)
+            check(side.size.w > side.size.h)
+            val bitmap = previewBitmap(job, side)
+            try {
+                check(sample(bitmap, Color.RED) && sample(bitmap, Color.BLUE)) { "The preview lost a source." }
+            } finally { bitmap.recycle() }
+            val output = File(root, "output.pdf")
+            output.outputStream().use { writePdf(job, it, sequenceOf(0), { job.layout.plan(it) }) }
+            val outputPage = openPages(output, "Output").single()
+            check(outputPage.size.w > outputPage.size.h)
+            val printed = imageFor(outputPage, 420, 300, false)
+            try {
+                check(sample(printed, Color.RED) && sample(printed, Color.BLUE)) { "The exported PDF lost a source." }
+            } finally { printed.recycle() }
+
+            val history = File(context.filesDir, "snapshots")
+            val snapshot = Snapshots.save(job, history)
+            try {
+                ZipFile(snapshot).use {
+                    val thumbnail = it.entries().nextElement()
+                    check(thumbnail.name == "thumbnail.bmp" && thumbnail.method == java.util.zip.ZipEntry.STORED)
+                }
+                val reopened = Snapshots.load(snapshot, root)
+                check(reopened.pages.map(Page::note) == listOf("Fixture", ""))
+                check(reopened.options == job.options)
+                val uri = android.provider.DocumentsContract.buildDocumentUri(context.packageName + ".snapshots", snapshot.name)
+                val cover = android.provider.DocumentsContract.getDocumentThumbnail(context.contentResolver, uri,
+                    android.graphics.Point(150, 150), null)
+                check(cover != null && cover.width > 0)
+                cover.recycle()
+                val store = WorkspaceStore(root)
+                store.save(WorkspaceState(reopened, 0, 1, 1.5f, 2))
+                val saved = checkNotNull(store.load())
+                check(saved.selection == 1 && saved.tab == 2 && saved.zoom == 1.5f)
+                check(saved.job.pages.map(Page::note) == listOf("Fixture", ""))
+
+                val captureInbox = CaptureInbox(context)
+                val id = UUID.randomUUID().toString()
+                val capture = output.inputStream().use { captureInbox.stage(id, "Smoke Print", it) { false } }
+                try {
+                    val retry = output.inputStream().use { captureInbox.stage(id, "Smoke Print", it) { false } }
+                    check(retry.pdf == capture.pdf)
+                    check(captureInbox.pending().count { it.pdf == retry.pdf } == 1)
+                    check(openPages(capture.pdf, capture.title).size == 1)
+                } finally {
+                    capture.marker.delete()
+                    capture.pdf.delete()
+                }
+            } finally { snapshot.delete() }
+        } finally {
+            root.deleteRecursively()
+            runOnMainSync { screen.finish() }
+        }
+    }
+
+    private fun fixture(dir: File, name: String, color: Int): File {
+        val image = Bitmap.createBitmap(200, 300, Bitmap.Config.ARGB_8888)
+        return File(dir, name).also { path ->
+            try {
+                image.eraseColor(color)
+                path.outputStream().use { check(image.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+            } finally { image.recycle() }
+        }
+    }
+
+    private fun sample(image: Bitmap, reference: Int): Boolean {
+        for (y in 0 until image.height step 5) for (x in 0 until image.width step 5) {
+            val pixel = image.getPixel(x, y)
+            if (reference == Color.RED && Color.red(pixel) > 180 && Color.blue(pixel) < 70) return true
+            if (reference == Color.BLUE && Color.blue(pixel) > 180 && Color.red(pixel) < 70) return true
+        }
+        return false
+    }
+}

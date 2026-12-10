@@ -18,6 +18,7 @@ private const val PRINTER = 4
 private const val INTEGER = 0x21
 private const val BOOLEAN = 0x22
 private const val ENUM = 0x23
+private const val RESOLUTION = 0x32
 private const val RANGE = 0x33
 private const val COLLECTION = 0x34
 private const val END_COLLECTION = 0x37
@@ -34,6 +35,17 @@ internal data class IppValue(val tag: Int, val bytes: ByteArray, val members: Li
     fun text(): String = bytes.toString(Charsets.UTF_8)
     fun number(): Int? = if (tag in listOf(INTEGER, ENUM) && bytes.size == 4)
         DataInputStream(ByteArrayInputStream(bytes)).readInt() else null
+    fun resolution(): RasterResolution? = if (tag == RESOLUTION && bytes.size == 9) {
+        DataInputStream(ByteArrayInputStream(bytes)).let {
+            val x = it.readInt()
+            val y = it.readInt()
+            when (it.readUnsignedByte()) {
+                3 -> RasterResolution(x, y)
+                4 -> RasterResolution((x * 2.54f).toInt(), (y * 2.54f).toInt())
+                else -> null
+            }
+        }
+    } else null
     fun range(): IntRange? = if (tag == RANGE && bytes.size == 8)
         DataInputStream(ByteArrayInputStream(bytes)).let { it.readInt()..it.readInt() } else null
 
@@ -162,8 +174,22 @@ internal data class IppMedia(val paper: Paper, val tray: String?, val margins: M
 internal data class IppProfile(
     val name: String, val formats: Set<String>, val sides: Set<String>, val trays: List<String>,
     val papers: List<Paper>, val media: List<IppMedia>, val web: String?, val maxCopies: Int,
-    val accepting: Boolean, val jobAttributes: Set<String>, val status: String
+    val accepting: Boolean, val jobAttributes: Set<String>, val status: String,
+    val rasterTypes: Set<String>, val resolutions: List<RasterResolution>, val sheetBack: String
 ) {
+    fun raster(options: Options): RasterMode? {
+        if ("image/pwg-raster" !in formats || (options.usesDuplex && sheetBack !in
+                listOf("normal", "flipped", "manual-tumble", "rotated"))) return null
+        val gray = when {
+            "sgray_8" in rasterTypes && (options.grayscale || "srgb_8" !in rasterTypes) -> true
+            "srgb_8" in rasterTypes -> false
+            else -> return null
+        }
+        return resolutions.asSequence().filter { it.x in 72..600 && it.y in 72..600 }
+            .map { RasterMode(it, gray, sheetBack) }
+            .filter { it.width(options.paper).toLong() * it.height(options.paper) <= 12_000_000 }
+            .minByOrNull { kotlin.math.abs(it.resolution.x - 300) + kotlin.math.abs(it.resolution.y - 300) }
+    }
     fun media(paper: Paper, tray: String?): IppMedia? =
         media.firstOrNull { it.paper == paper && it.tray == tray } ?: media.firstOrNull { it.paper == paper && it.tray == null }
 }
@@ -204,7 +230,8 @@ internal class IppClient(address: String) {
         val group = request(0x000b, listOf(requested(
             "printer-name", "printer-more-info", "printer-is-accepting-jobs", "printer-state", "printer-state-reasons",
             "document-format-supported", "sides-supported", "copies-supported", "media-supported",
-            "media-source-supported", "media-col-database", "media-col-ready", "job-creation-attributes-supported"
+            "media-source-supported", "media-col-database", "media-col-ready", "job-creation-attributes-supported",
+            "pwg-raster-document-type-supported", "pwg-raster-document-resolution-supported", "pwg-raster-document-sheet-back"
         ))).groups.firstOrNull { it.tag == PRINTER } ?: error("Printer capabilities are unavailable.")
         fun strings(key: String) = group.get(key).map(IppValue::text).toSet()
         val media = (group.get("media-col-database") + group.get("media-col-ready")).mapNotNull(::media)
@@ -217,12 +244,14 @@ internal class IppClient(address: String) {
             group.get("copies-supported").firstOrNull()?.range()?.last?.coerceIn(1, 999) ?: 1,
             group.get("printer-is-accepting-jobs").firstOrNull()?.bytes?.firstOrNull()?.toInt() != 0,
             strings("job-creation-attributes-supported"),
-            when (group.number("printer-state")) { 3 -> "Idle"; 4 -> "Printing"; 5 -> "Stopped"; else -> "Unknown" })
+            when (group.number("printer-state")) { 3 -> "Idle"; 4 -> "Printing"; 5 -> "Stopped"; else -> "Unknown" },
+            strings("pwg-raster-document-type-supported"), group.get("pwg-raster-document-resolution-supported").mapNotNull { it.resolution() },
+            group.text("pwg-raster-document-sheet-back").orEmpty())
     }
 
-    fun print(file: File, job: Job, profile: IppProfile, tray: String?): Int? {
+    fun print(file: File, job: Job, profile: IppProfile, tray: String?, format: String = "application/pdf"): Int? {
         require(profile.accepting) { "The printer is not accepting jobs." }
-        require("application/pdf" in profile.formats) { "This printer requires the Android print service for its document format." }
+        require(format in profile.formats) { "This printer requires the Android print service for its document format." }
         require(job.copies <= profile.maxCopies) { "The printer supports up to ${profile.maxCopies} copies." }
         require(profile.papers.isEmpty() || job.options.paper in profile.papers) { "The selected paper is unavailable." }
         require(tray == null || tray in profile.trays) { "The selected paper source is no longer available." }
@@ -249,7 +278,7 @@ internal class IppClient(address: String) {
         }
         if ("print-scaling" in profile.jobAttributes) template += keyword("print-scaling", "none")
         val response = request(0x0002, listOf(text(NAME, "job-name", "NicePrint"),
-            text(0x49, "document-format", "application/pdf"), IppAttribute("ipp-attribute-fidelity", IppValue.flag(true))),
+            text(0x49, "document-format", format), IppAttribute("ipp-attribute-fidelity", IppValue.flag(true))),
             template, file)
         require(response.status == 0) { "Printer accepted the job with changes (IPP 0x${response.status.toString(16)}). Check the queue before retrying." }
         return response.groups.firstOrNull { it.tag == JOB }?.number("job-id")
