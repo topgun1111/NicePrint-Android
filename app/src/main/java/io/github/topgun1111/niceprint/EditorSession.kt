@@ -31,6 +31,9 @@ internal class EditorSession(context: Context) {
 
         fun cleanPreviousWorkspace(context: Context) {
             val previous = File(context.filesDir, "workspace")
+            context.cacheDir.listFiles { file -> file.isFile &&
+                file.name.matches(Regex("(ipp-.*\\.(pdf|pwg)|export-.*\\.tmp)")) }
+                .orEmpty().forEach(File::delete)
             previous.listFiles().orEmpty().filterNot { it.name == "capture" }.forEach(File::deleteRecursively)
             // Prior versions kept a duplicate PDF for every acknowledged capture.
             File(previous, "capture").listFiles { file -> file.extension == "done" }.orEmpty().forEach {

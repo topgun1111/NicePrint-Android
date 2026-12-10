@@ -24,7 +24,7 @@ internal fun privateIpv4(raw: String, allowTailnet: Boolean = true): String? {
     val parts = raw.trim().split('.')
     if (parts.size != 4 || parts.any { !it.matches(Regex("[0-9]{1,3}")) }) return null
     val octets = parts.map(String::toInt)
-    if (octets.any { it !in 0..255 } || octets.last() == 0 || octets.last() == 255) return null
+    if (octets.any { it !in 0..255 }) return null
     val (first, second) = octets
     if (first == 10 || first == 172 && second in 16..31 || first == 192 && second == 168 ||
         first == 169 && second == 254 || allowTailnet && first == 100 && second in 64..127) {
@@ -57,7 +57,11 @@ internal class PcPrint(rawAddress: String, private val timeout: Int = 6500) {
 
     fun print(file: File, job: Job, printer: String?, tray: String?, key: String = UUID.randomUUID().toString()): PcPrintResult {
         require(file.length() in 1..(300L shl 20)) { "The PC Print PDF must be under 300 MB." }
-        val reply = request("POST", "/print", printOptions(job, printer, tray, key), file, 115000)
+        val reply = try {
+            request("POST", "/print", printOptions(job, printer, tray, key), file, 115000)
+        } catch (error: java.io.IOException) {
+            throw IllegalStateException("PC Print stopped responding. Check the Windows queue before retrying.", error)
+        }
         require(reply.optBoolean("ok")) { reply.string("error") ?: "PC Print refused the job." }
         require(reply.optBoolean("printed") || reply.optBoolean("queued") || reply.optBoolean("duplicate")) {
             "PC Print did not confirm receipt. Check its queue before trying again."

@@ -1082,7 +1082,7 @@ class MainActivity : Activity() {
                 require(source == null || current.trays.any { it.id == source }) { "The selected paper source is unavailable." }
                 val margins = pcMargins(current)
                 val plan: (Int) -> Side = { request.layout.plan(it, mediaMargins = { margins }) }
-                val file = File.createTempFile("pcprint-", ".pdf", cacheDir)
+                val file = File.createTempFile("pcprint-", ".pdf", workspace)
                 try {
                     file.outputStream().buffered().use {
                         writePdf(request, it, (0 until request.layout.sideCount).asSequence(), plan)
@@ -1124,7 +1124,7 @@ class MainActivity : Activity() {
             work("Sending directly to the Wi-Fi printer…", {
                 val current = target.info()
                 val plan: (Int) -> Side = { plannedSide(request, it, current, source) }
-                val ids = wifiPrint(target, current, request, source, cacheDir, plan)
+                val ids = wifiPrint(target, current, request, source, workspace, plan)
                 ids.forEach { prefs.edit().putBoolean("ippJob:${target.endpoint}:$it", true).apply() }
                 val saved = runCatching { saveSnapshot(request, plan(0), current.name, source) }.isSuccess
                 ids to saved
@@ -1255,7 +1255,7 @@ class MainActivity : Activity() {
                 exportJob = null
                 if (uri != null) afterPicker {
                     work("Writing export…", {
-                        val temporary = File.createTempFile("export-", ".tmp", cacheDir)
+                        val temporary = File.createTempFile("export-", ".tmp", workspace)
                         try {
                             temporary.outputStream().use { output ->
                                 if (request == EXPORT_PDF) writePdf(export, output,
