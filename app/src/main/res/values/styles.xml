@@ -1,10 +1,10 @@
 <resources>
-    <style name="NicePrintTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+    <style name="NicePrintBaseTheme" parent="android:style/Theme.Material.Light.NoActionBar">
         <item name="android:fontFamily">sans</item>
         <item name="android:windowLightStatusBar">true</item>
         <item name="android:statusBarColor">#CBCBCB</item>
-        <item name="android:navigationBarColor">#F5F5F5</item>
-        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:navigationBarColor">#4D4D4D</item>
         <item name="android:colorAccent">#354C70</item>
     </style>
+    <style name="NicePrintTheme" parent="NicePrintBaseTheme" />
 </resources>
