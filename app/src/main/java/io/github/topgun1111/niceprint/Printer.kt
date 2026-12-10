@@ -22,7 +22,7 @@ internal class Printer(private val job: Job, private val worker: Executor) : Pri
             return
         }
         settings = new
-        val info = PrintDocumentInfo.Builder("NicePrint.pdf")
+        val info = PrintDocumentInfo.Builder(OUTBOUND_DOCUMENT)
             .setContentType(PrintDocumentInfo.CONTENT_TYPE_DOCUMENT)
             .setPageCount(job.layout.sideCount).build()
         callback.onLayoutFinished(info, old != new)

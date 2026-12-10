@@ -70,7 +70,8 @@ internal class Layout(private val pages: List<Size>, val options: Options) {
     }
 
     fun plan(side: Int, paper: Paper = options.paper, margins: Margins = Margins(18f, 18f, 18f, 18f),
-             forcedLandscape: Boolean? = null, fixedSize: Size? = null): Side {
+             forcedLandscape: Boolean? = null, fixedSize: Size? = null,
+             mediaMargins: ((Boolean) -> Margins?)? = null): Side {
         val first = if (options.usesDuplex) side and 1.inv() else side
         val end = min(sideCount, first + if (options.usesDuplex) 2 else 1)
         val firstPage = indexes(first).firstOrNull { it >= 0 }?.let(pages::get)
@@ -92,7 +93,7 @@ internal class Layout(private val pages: List<Size>, val options: Options) {
             for (current in first until end) {
                 val candidates = grids(current, landscape, fixed == null || forcedLandscape != null)
                 val candidate = candidates.map { grid ->
-                    val slots = slots(current, size, margins, grid)
+                    val slots = slots(current, size, mediaMargins?.invoke(landscape) ?: margins, grid)
                     val score = slots.sumOf {
                         if (it.index < 0) 0.0 else fit(pages[it.index], it.box).let { rect ->
                             rect.w.toDouble() * rect.h
