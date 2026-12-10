@@ -1,0 +1,72 @@
+# NicePrint Android
+
+NicePrint Android is a standalone Android port of [NicePrint for Windows](https://github.com/topgun1111/NicePrint). The goal is the same classic print workspace and the same printed result from the same job. Match the Windows interface on wide screens and adapt the same controls to narrow touch screens.
+
+**Status:** Repository and port plan established. Implementation starts with the layout engine and the classic preview workspace.
+
+**Windows baseline:** [`768e1794`, preview 0.1.39](https://github.com/topgun1111/NicePrint/tree/768e179490f803f1e1d3ff8cb07c3c44418caeee). This includes editable snapshots, embedded thumbnails, and faster wheel navigation.
+
+## Architecture
+
+Use Kotlin and Jetpack Compose for the app and plain Kotlin for the layout rules. Port the behavior from the Windows core using shared test fixtures. The existing WinUI workspace, Windows spooler, and MSIX installer are tightly bound to Windows. Kotlin keeps the Android print, storage, and lifecycle integration native. Start with one Android app module and one JVM layout module. Standard builds and tests use GitHub Actions, with no backend or recurring service required.
+
+| Layer | Windows reference | Android implementation |
+| --- | --- | --- |
+| Page model and sheet planning | `PageWorkspace.cs`, `SheetLayout.cs`, `PagePlacement.cs`, `PrintGeometry.cs` | Stable page IDs, immutable job state, and a deterministic sheet plan in physical units. Carry over layout ordering, grid choices, normalized placement, and front/back pairing. |
+| Document intake and workspace | `PreviewDocument.cs`, `CaptureInbox.cs`, `VirtualPrinterTask.cs` | System file picker, Open with, single and multiple Share to NicePrint, and a durable incoming-job queue. Stage local copies before adding pages and isolate failed imports. Add system virtual-printer capture in a later slice. |
+| Rendering and export | `SheetRenderer.cs`, `PageThumbnail.cs` | Native PDF and image decoding with bounded caches. Use the same placement and compositing rules for the preview, sheet PNG, snapshot cover, PDF export, and print. Keep preview resolution separate from output resolution. |
+| Workspace and interaction | `PreviewWindow.Classic.cs`, `PreviewWindow.Resize.cs`, `SideWheelNavigator.cs` | Custom Compose controls and a paper canvas using the Windows palette, spacing, toolbar and tabs as the reference. Support touch plus mouse, wheel, and keyboard. |
+| Printing and printer controls | `PhysicalPrinter.cs`, `PreviewWindow.PrinterUi.cs` | Android print adapter plus a printer capability interface. Provide system print and PDF first. Evaluate direct IPP or a vendor-supported path where necessary for tray and maintenance parity. |
+| Snapshots and settings | `PrintSnapshot.cs`, `PreviewWindow.Snapshots.cs`, Windows thumbnail provider | Read and write the Windows version 1 archive. Add a thumbnail history, Open with, export to user-selected storage, and settings for the last layout and supported output choices. |
+| Distribution | Windows preview workflow and updater | Android-only CI, emulator smoke tests, and signed APK releases once release setup is authorized. Keep one application ID and signing key for upgrades. |
+
+## Delivery order
+
+### 1. Capture the desktop reference and port the layout rules
+
+- Capture Windows reference screenshots at known DPI for the empty workspace, imported job, each tab, mixed duplex layout, zoom, page context menu, resize handles, and snapshots. Use the colors and hierarchy in `PreviewWindow.Classic.cs` as the initial specification. Use NicePrint's own printer artwork and Android-appropriate vector equivalents for toolbar glyphs.
+- Port 1/2/4/8-up, fixed 2 across and 2 stacked, booklet, bypass, 2+1, 1+2, and independent 1–4 by 1–4 front and back grids. Preserve automatic orientation, shared orientation across the two sides of a sheet, short-edge booklet flipping, padding, and printable margins. Preserve rules for enlargement, borders, page tags, grayscale, lightening, and notes.
+- Run the same numbered fixture cases on Windows and Android. Check page order, blank slots, orientation, slot rectangles and clipping. An eight-page 2+1 job must produce 1–2 / 3, 4–5 / 6, 7–8 / blank. Test ties in auto orientation, mixed source sizes, and paper size changes.
+
+### 2. Deliver a working import-to-preview slice
+
+- Import multiple PDF, PNG, JPEG, and BMP files from the picker or Android sharing. Keep the active workspace open and append files in order. Recover staged work after process recreation and preserve the current side, zoom, selection, and pending note across folding or rotation. Queue new imports while an edit or print is in progress.
+- Build the gray toolbar with the same icon order, Layout / Jobs / Notes tabs, white paper on the gray background, and status strip. On a tablet or unfolded foldable use the left sidebar and paper side by side wherever the window fits. On the cover screen keep the paper readable and reveal the same sidebar controls in a collapsible panel. Keep touch hit areas large enough without visually enlarging every icon.
+- Render a printable side at a time. Keep the visible side on screen while the requested side loads. Prefetch adjacent sides, skip rendering intermediate requests during fast navigation, and cancel obsolete jobs. Use next/previous actions and swipes when fitted, preserve pan and pinch at higher zoom, and support wheel navigation and modifier-wheel zoom with a mouse.
+- Verify file order and thumbnail generation, repeated imports, a corrupt document alongside valid files, and smooth navigation on a large job.
+
+### 3. Match editing and exports
+
+- Select pages on paper or in Jobs. Implement reorder across documents, duplicate, remove and undo, printed notes, and per-page quarter turns. Map right-click to long-press and retain right-click support on desktop-style Android input. Directional commands swap the nearest occupied slot on the same printed side.
+- Port drag-to-move, eight resize handles, fill selected page, fill this side, and reset. Store edits relative to the page's slot and preserve them through supported reorder and layout changes. Keep global paper rotation separate from selected-page rotation. Preserve bypass behavior.
+- Export the visible sheet as PNG and the whole laid-out job as PDF. Preserve the final side sequence, paper dimensions, margins, and edits, including repeated copies in explicit PDF export. Verify preview and exported output against shared Windows fixtures. Keep render and write off the UI thread and handle canceled exports.
+
+### 4. Deliver editable snapshots and print history
+
+- Write the Windows version 1 ZIP layout with `job.json`, embedded source files, page order, notes, placement, rotation, paper and layout settings. Keep compatible enum values and measurements. Write the optional `thumbnail.bmp` as the first stored entry for Windows Explorer compatibility. Read older snapshots without thumbnails and generate their covers locally.
+- Save the exact submitted or exported job, including print settings NicePrint can observe. Track submission separately from confirmed completion. Opening a job on another platform keeps its layout and offers a valid local destination if the stored printer or tray is unavailable.
+- Open `.niceprint` files from Files and sharing where the originating provider delivers a matching file type. Provide a Recent Prints grid with reliable covers. Evaluate a DocumentsProvider for NicePrint-managed snapshots so compatible system file pickers can show covers. Generic file managers decide whether to display thumbnails for that file type.
+- Test Windows-to-Android and Android-to-Windows reopen and reprint, older and corrupt archives, and canceled provider writes. Stage archive writes so a failed save leaves a usable copy of the job.
+
+### 5. Integrate Android printing and virtual capture
+
+- Start with Android's print dialog using `PrintManager` and `PrintDocumentAdapter`. Handle repeated layout calls, requested output page ranges, cancellation, media dimensions, margins, color and supported duplex settings. Let the system handle physical copy counts so copies are applied once. Preserve the job for repeat printing. Test how a service handles a job mixing portrait and landscape sheets and document any fallback before claiming exact output.
+- In an early emulator spike, prove a user-enabled `PrintService` can appear as **NicePrint**, receive a job from another app, and store it durably. Complete the inbound system job after successful local capture. Queue incoming jobs and open the workspace from a notification when Android restricts background launches. Prevent NicePrint from capturing its own outbound job where destination information permits it and provide a clear recovery path.
+- Add job status and available cancel controls for jobs NicePrint submits. Check vendor print service or IPP support for paper trays, printer preferences, maintenance, and queue shortcuts. Remember supported per-printer choices without making unsupported settings appear functional. Where supported, expose vendor maintenance and richer queues through app or printer interface links.
+- Verify Save as PDF in the emulator, then run physical tests on the Brother DCP-T830DW or the actual target printer. Check A4 scaling, exact placement, portrait/landscape, both flip edges, booklet folding, tray selection where exposed, and queue states.
+
+### 6. Build, test, and release from GitHub
+
+- Run lint, layout fixtures, API-level checks, and emulator smoke tests on pull requests. Add visual comparison checks for compact and expanded widths. Verify touch and fold/unfold on a real foldable and printer output on real hardware separately.
+- Use a stable APK signing key and application ID. When release setup is authorized, publish APKs, checksums and a changelog through GitHub Releases with a monotonic version code and commit in the display version. Keep user downloads on Releases.
+- Port the update button after the first signed release. Show version, changelog, and download status. Verify checksum and APK signing identity, preserve active work, and use Android's user-approved installation flow.
+
+## Official Android references
+
+- [Adaptive layouts and window sizes](https://developer.android.com/develop/adaptive-apps/guides/get-started-with-adaptive-apps)
+- [Printing custom documents](https://developer.android.com/training/printing/custom-docs)
+- [Print attributes API](https://developer.android.com/reference/android/print/PrintAttributes.Builder)
+- [Print service API](https://developer.android.com/reference/android/printservice/PrintService)
+- [Storage Access Framework](https://developer.android.com/training/data-storage/shared/documents-files)
+- [DocumentsProvider API](https://developer.android.com/reference/android/provider/DocumentsProvider)
+- [Background activity restrictions](https://developer.android.com/develop/background-work/background-tasks/bal)
