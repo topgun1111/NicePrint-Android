@@ -90,9 +90,23 @@ internal class WifiPrinterDiscovery(context: Context, private val found: (Discov
 }
 
 internal object PrinterLanSearch {
-    fun pc(context: Context, discoveries: (DiscoveredPrinter) -> Unit) = search(context, PcPrint.PORT) { host ->
-        val print = PcPrint(host, timeout = 1100).info()
-        discoveries(DiscoveredPrinter(host, print.server))
+    fun pc(context: Context, discoveries: (String, PcPrinter) -> Unit) = search(context, PcPrint.PORT) { host ->
+        discoveries(host, PcPrint(host, timeout = 2500).info())
+    }
+
+    // Same TCP hello ports as PCShare Discovery.tcpProbe; never sweep Tailscale.
+    fun peers(context: Context, discoveries: (SharePeer) -> Unit) = search(context, 0) { host ->
+        peer(host)?.let(discoveries)
+    }
+
+    fun peer(host: String): SharePeer? {
+        if (privateIpv4(host) != host) return null
+        for (port in 8765..8769) {
+            if (Thread.currentThread().isInterrupted) return null
+            val open = runCatching { Socket().use { it.connect(InetSocketAddress(host, port), 180) } }.isSuccess
+            if (open) runCatching { PcSharePeers.probe(host, port) }.getOrNull()?.let { return it }
+        }
+        return null
     }
 
     fun wifi(context: Context, discoveries: (DiscoveredPrinter) -> Unit) = search(context, 631) { host ->
@@ -122,7 +136,7 @@ internal object PrinterLanSearch {
         try {
             workers.invokeAll(hosts.map { host -> Callable {
                 runCatching {
-                    Socket().use { it.connect(InetSocketAddress(host, port), 325) }
+                    if (port != 0) Socket().use { it.connect(InetSocketAddress(host, port), 325) }
                     probe(host)
                 }
             } }, 13, TimeUnit.SECONDS)

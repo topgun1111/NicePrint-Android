@@ -208,7 +208,8 @@ internal data class IppJob(val id: Int, val name: String, val state: Int) {
     val active get() = state in 3..6
 }
 
-internal class IppClient(address: String, private val timeout: Int = 7000) {
+internal class IppClient(address: String, private val timeout: Int = 7000,
+                         private val relay: PcShareRelay? = null) {
     val endpoint: URI = URI(address.trim()).let {
         require(it.scheme in listOf("ipp", "ipps") && !it.host.isNullOrBlank() && it.rawUserInfo == null &&
             it.rawQuery == null && it.rawFragment == null && (it.port == -1 || it.port in 1..65535)) {
@@ -229,7 +230,8 @@ internal class IppClient(address: String, private val timeout: Int = 7000) {
         URI(it.scheme, null, it.host, if (it.port == -1) 631 else it.port,
             it.path.ifBlank { "/ipp/print" }, null, null)
     }
-    private val transport = URI(if (endpoint.scheme == "ipps") "https" else "http",
+    val connectionAddress: String get() = relay?.address ?: endpoint.toASCIIString()
+    private val transport = relay?.transport ?: URI(if (endpoint.scheme == "ipps") "https" else "http",
         null, endpoint.host, endpoint.port, endpoint.path, null, null)
     private val nextId = AtomicInteger(1)
 
@@ -366,6 +368,11 @@ internal class IppClient(address: String, private val timeout: Int = 7000) {
     private fun text(tag: Int, name: String, value: String) = IppAttribute(name, IppValue.text(tag, value))
 
     companion object {
+        fun fromAddress(address: String): IppClient {
+            if (!address.startsWith("pcshare://")) return IppClient(address)
+            val relay = PcShareRelay.parse(address)
+            return IppClient(relay.printerUri.toASCIIString(), relay = relay)
+        }
         fun safeWebAddress(address: String) = runCatching {
             val url = URI(address)
             url.scheme in listOf("http", "https") && !url.host.isNullOrBlank() && url.rawUserInfo == null

@@ -77,7 +77,7 @@ class MainActivity : Activity() {
     private var pcProfile: PcPrinter? = null
     private var pcTray: String? = null
     private val printerQueries = Executors.newSingleThreadExecutor()
-    private val lanSearch = Executors.newSingleThreadExecutor()
+    private val lanSearch = Executors.newFixedThreadPool(4)
     private var finding: AlertDialog? = null
 
     override fun onCreate(state: Bundle?) {
@@ -943,79 +943,193 @@ class MainActivity : Activity() {
         }
     }
 
+    // Native counterpart of PCShare ui.html pickPrinter / choosePrinter (c0cbe830).
     private fun printerMenu(printAfter: Boolean = false) {
         if (editorClosing || busy) return showStatus("Wait for the current operation.")
-        val wifi = prefs.getString("printerAddress", null)
-        val savedPc = prefs.getString("pcAddress", null)
-        val items = mutableListOf<Pair<String, () -> Unit>>()
-        if (wifi != null) items += "Wi-Fi · ${printerProfile?.name ?: wifi}" to {
-            connectPrinter(wifi, printAfter)
-        }
-        if (savedPc != null) items += "PC Print · ${pcProfile?.label ?: savedPc}" to {
-            connectPc(savedPc, prefs.getString("pcPrinter:$savedPc", null), printAfter)
-        }
-        items += "Find Wi-Fi printers…" to { discover(pcMode = false, printAfter = printAfter) }
-        items += "Find Windows PC Print…" to { discover(pcMode = true, printAfter = printAfter) }
-        items += "Enter Wi-Fi printer address…" to { configurePrinter(printAfter = printAfter) }
-        items += "Enter Windows PC address…" to { configurePrinter(pcMode = true, printAfter = printAfter) }
-        if (printAfter) items += "Save PDF…" to { export(false) }
-        choose(if (printAfter) "Print with NicePrint" else "Printers", items.map { it.first }) { items[it].second() }
-    }
-
-    private fun discover(pcMode: Boolean, printAfter: Boolean) {
         if (finding != null) return
-        val results = mutableListOf<DiscoveredPrinter>()
-        val labels = ArrayAdapter<String>(this, android.R.layout.simple_list_item_1)
-        val list = ListView(this).apply {
-            adapter = labels
-            minimumHeight = dp(180)
+        val dark = Color.rgb(32, 31, 45)
+        val ink = Color.rgb(232, 226, 247)
+        val purple = Color.rgb(192, 145, 240)
+        val muted = Color.rgb(179, 174, 194)
+        fun bg(color: Int, radius: Int, stroke: Int? = null) =
+            android.graphics.drawable.GradientDrawable().apply {
+                setColor(color); cornerRadius = dp(radius).toFloat()
+                if (stroke != null) setStroke(dp(1), stroke)
+            }
+        fun text(value: String, size: Float = 14f, color: Int = ink) = TextView(this).apply {
+            this.text = value; textSize = size; setTextColor(color)
+            gravity = Gravity.CENTER_VERTICAL
         }
-        val message = label(if (pcMode) "Looking for PC Print on this Wi-Fi network…" else "Looking for Wi-Fi printers…").apply {
-            setPadding(dp(20), dp(10), dp(20), dp(4))
+        fun action(value: String, filled: Boolean = false, click: () -> Unit) =
+            text(value, 15f, if (filled) Color.rgb(42, 22, 59) else purple).apply {
+                background = bg(if (filled) purple else Color.TRANSPARENT, 24)
+                setPadding(dp(13), dp(7), dp(13), dp(7)); minimumHeight = dp(44)
+                isClickable = true; isFocusable = true; setOnClickListener { click() }
+            }
+        val content = column().apply {
+            setPadding(dp(14), dp(10), dp(14), dp(10)); setBackgroundColor(dark)
         }
-        val body = column().apply { addView(message); addView(list, LinearLayout.LayoutParams(-1, dp(250))) }
-        val dialog = AlertDialog.Builder(this).setTitle(if (pcMode) "Windows PC Print" else "Wi-Fi printers")
-            .setView(body).setNegativeButton("Close", null)
-            .setNeutralButton("Enter address…") { _, _ -> configurePrinter(pcMode, printAfter) }.create()
+        val title = text("Print on…", 21f).apply { setPadding(dp(4), dp(2), dp(4), dp(8)) }
+        val message = text("Searching printers…", 13f, muted)
+        val rows = column()
+        val scroll = ScrollView(this).apply { addView(rows) }
+        val maxHeight = (resources.displayMetrics.heightPixels * .53f).toInt().coerceAtLeast(dp(100))
+        content.addView(title); content.addView(message)
+        content.addView(scroll, LinearLayout.LayoutParams(-1, maxHeight))
+        val controls = column()
+        content.addView(controls)
+        val dialog = AlertDialog.Builder(this).setView(content).create()
         finding = dialog
-        fun add(printer: DiscoveredPrinter) {
-            if (!dialog.isShowing || results.any { it.address == printer.address }) return
-            val host = runCatching { java.net.URI(printer.address).host }.getOrNull()
-            if (host != null && results.any { runCatching { java.net.URI(it.address).host }.getOrNull() == host }) return
-            results += printer
-            labels.add("${printer.name}\n${printer.address}")
-            message.text = "Choose a printer."
+        var generation = 0
+        var nsd: WifiPrinterDiscovery? = null
+        val tasks = mutableListOf<Future<*>>()
+        val pcCards = linkedMapOf<String, PcPrinter>()
+        val failed = linkedMapOf<String, String>()
+        val wifiCards = linkedMapOf<String, DiscoveredPrinter>()
+        val peerCards = linkedMapOf<String, SharePeer>()
+        val remembered = prefs.getStringSet("pcHosts", emptySet()).orEmpty().toMutableSet()
+        prefs.getString("pcAddress", null)?.let(remembered::add)
+        fun remember(host: String) {
+            if (remembered.size < 64 && remembered.add(host))
+                prefs.edit().putStringSet("pcHosts", remembered.toSet()).apply()
         }
-        var search: Future<*>? = null
-        val fallback = Runnable {
-            if (!dialog.isShowing || results.isNotEmpty()) return@Runnable
-            search = lanSearch.submit {
-                val callback: (DiscoveredPrinter) -> Unit = { device -> runOnUiThread { add(device) } }
-                runCatching {
-                    if (pcMode) PrinterLanSearch.pc(this, callback)
-                    else PrinterLanSearch.wifi(this, callback)
-                }
-                runOnUiThread {
-                    if (dialog.isShowing && results.isEmpty()) message.text = "No devices found. Enter the printer or PC address."
+        fun openPc(host: String, name: String) {
+            remember(host); dialog.dismiss(); connectPc(host, name, printAfter)
+        }
+        fun openWifi(address: String) {
+            dialog.dismiss(); connectPrinter(address, printAfter)
+        }
+        fun group(name: String, via: String, count: String): LinearLayout {
+            val box = column().apply {
+                background = bg(Color.rgb(37, 35, 49), 12, Color.rgb(72, 68, 87))
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+            }
+            box.addView(text("$name  ·  $via", 15f).apply {
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+            })
+            box.addView(text(count, 12f, if (count.contains("printer") && !count.startsWith("No"))
+                Color.rgb(238, 166, 87) else muted))
+            rows.addView(box, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+            return box
+        }
+        fun chip(box: LinearLayout, name: String, tag: String, filled: Boolean, click: () -> Unit) {
+            box.addView(action("$name  ·  $tag", filled, click), LinearLayout.LayoutParams(-2, -2).apply {
+                topMargin = dp(4)
+            })
+        }
+        fun draw() {
+            if (!dialog.isShowing) return
+            val position = scroll.scrollY
+            rows.removeAllViews()
+            pcCards.forEach { (host, profile) ->
+                val box = group(profile.server + " · " + host, PcSharePeers.via(host),
+                    if (profile.names.isEmpty()) "No printer access" else profile.names.size.toString() + " printers")
+                profile.names.forEach { name -> chip(box, name, "PC print service", true) { openPc(host, name) } }
+                profile.problem?.let { box.addView(text(it, 12f, muted)) }
+            }
+            failed.filterKeys { it !in pcCards }.forEach { (host, why) ->
+                group(host, PcSharePeers.via(host), why)
+            }
+            peerCards.values.forEach { peer ->
+                if (peer.host !in pcCards || peer.printers.isNotEmpty()) {
+                    val box = group(peer.name, PcSharePeers.via(peer.host),
+                        if (peer.printers.isEmpty()) "No printer access" else peer.printers.size.toString() + " printers")
+                    peer.printers.forEach { item ->
+                        chip(box, item.name, "Wi-Fi printer", false) { openWifi(item.relay.address) }
+                    }
                 }
             }
+            if (wifiCards.isNotEmpty()) {
+                val box = group("Printers on this Wi-Fi", "Wi-Fi", wifiCards.size.toString() + " printers")
+                wifiCards.values.forEach { item -> chip(box, item.name, "Wi-Fi printer", false) { openWifi(item.address) } }
+            }
+            if (printAfter) {
+                val box = group("Save as PDF", "This phone", "No printer needed")
+                chip(box, "PDF file", "All layout options", false) { dialog.dismiss(); export(false) }
+            }
+            scroll.post { if (dialog.isShowing) scroll.scrollTo(0, position) }
         }
-        val discovery = if (!pcMode) runCatching { WifiPrinterDiscovery(this, ::add) }.getOrNull() else null
-        dialog.setOnDismissListener {
-            discovery?.close()
-            paper.removeCallbacks(fallback)
-            search?.cancel(true)
-            finding = null
+        fun stop() {
+            generation++
+            nsd?.close(); nsd = null
+            tasks.forEach { it.cancel(true) }; tasks.clear()
         }
-        list.setOnItemClickListener { _, _, position, _ ->
-            val choice = results[position]
-            dialog.dismiss()
-            if (pcMode) connectPc(choice.address, null, printAfter)
-            else connectPrinter(choice.address, printAfter)
+        fun scan() {
+            stop()
+            val token = generation
+            pcCards.clear(); failed.clear(); wifiCards.clear(); peerCards.clear()
+            message.text = "Searching printers…"
+            draw()
+            var pending = 4
+            fun onUi(block: () -> Unit) = runOnUiThread {
+                if (dialog.isShowing && generation == token) block()
+            }
+            fun finishSearch() = onUi {
+                pending--
+                if (pending == 0) {
+                    message.text = if (pcCards.isEmpty() && wifiCards.isEmpty() && peerCards.values.none { it.printers.isNotEmpty() })
+                        "No printers found. Search again or enter an address." else "Choose a printer."
+                }
+            }
+            fun pcFound(host: String, profile: PcPrinter) = onUi {
+                pcCards[host] = profile; failed.remove(host); remember(host); draw()
+            }
+            fun wifiFound(item: DiscoveredPrinter) = onUi {
+                val host = runCatching { java.net.URI(item.address).host }.getOrNull() ?: item.address
+                wifiCards[host] = item; draw()
+                message.text = "Choose a printer."
+            }
+            nsd = runCatching { WifiPrinterDiscovery(this, ::wifiFound).also { it.start() } }.getOrNull()
+            val saved = remembered.toList()
+            tasks += lanSearch.submit {
+                try { PrinterLanSearch.pc(this, ::pcFound) } finally { finishSearch() }
+            }
+            tasks += lanSearch.submit {
+                try { PrinterLanSearch.wifi(this, ::wifiFound) } finally { finishSearch() }
+            }
+            tasks += lanSearch.submit {
+                try {
+                    PrinterLanSearch.peers(this) { peer ->
+                        onUi { peerCards[peer.host] = peer; draw() }
+                        // Probe only advertised Tailscale IPs, never sweep the tailnet.
+                        peer.addresses.filter { it != peer.host && PcSharePeers.via(it) == "Tailscale" }.forEach { host ->
+                            runCatching { PcPrint(host, timeout = 1800).info() }.onSuccess { pcFound(host, it) }
+                        }
+                    }
+                } finally { finishSearch() }
+            }
+            tasks += lanSearch.submit {
+                try {
+                    saved.forEach { host ->
+                        if (Thread.currentThread().isInterrupted) return@submit
+                        runCatching { PcPrint(host, timeout = 1800).info() }
+                            .onSuccess { pcFound(host, it) }.onFailure { error ->
+                                onUi { if (host !in pcCards) { failed[host] = error.message?.take(160) ?: "No printer access"; draw() } }
+                            }
+                        PrinterLanSearch.peer(host)?.let { peer -> onUi { peerCards[peer.host] = peer; draw() } }
+                    }
+                    prefs.getString("printerAddress", null)?.let { address ->
+                        runCatching { IppClient.fromAddress(address).info() }.onSuccess { profile ->
+                            if (!address.startsWith("pcshare://")) wifiFound(DiscoveredPrinter(address, profile.name))
+                            else runCatching { PcShareRelay.parse(address) }.onSuccess { relay ->
+                                runCatching { PcSharePeers.probe(relay.host, relay.port) }.onSuccess { peer ->
+                                    onUi { peerCards[peer.host] = peer; draw() }
+                                }
+                            }
+                        }
+                    }
+                } finally { finishSearch() }
+            }
         }
+        controls.addView(action("Search for printers") { scan() })
+        controls.addView(action("Add PC Print by IP") { dialog.dismiss(); configurePrinter(true, printAfter) })
+        controls.addView(action("Enter Wi-Fi printer address") { dialog.dismiss(); configurePrinter(false, printAfter) })
+        controls.addView(action("Cancel") { dialog.dismiss() })
+        dialog.setOnDismissListener { stop(); finding = null }
         dialog.show()
-        discovery?.let { runCatching { it.start() } }
-        paper.postDelayed(fallback, if (pcMode) 0 else 3200)
+        dialog.window?.setBackgroundDrawable(bg(dark, 18))
+        dialog.window?.setLayout(minOf(resources.displayMetrics.widthPixels - dp(24), dp(620)), -2)
+        scan()
     }
 
     private fun configurePrinter(pcMode: Boolean = false, printAfter: Boolean = false) {
@@ -1037,7 +1151,7 @@ class MainActivity : Activity() {
     private fun connectPrinter(address: String, printAfter: Boolean = false) {
         work("Checking Wi-Fi printer…", {
             if ("://" in address) {
-                val target = IppClient(address)
+                val target = IppClient.fromAddress(address)
                 target to target.info()
             } else {
                 val ip = requireNotNull(privateIpv4(address)) { "Enter a local IPv4 address or an IPP URL." }
@@ -1046,14 +1160,14 @@ class MainActivity : Activity() {
                 } ?: error("No IPP printer responded. Check the address and Wi-Fi connection.")
             }
         }) { (detected, profile) ->
-            val target = IppClient(detected.endpoint.toASCIIString())
+            val target = IppClient.fromAddress(detected.connectionAddress)
             printer = target
             printerProfile = profile
             outputRoute = "wifi"
-            val key = "tray:" + target.endpoint.toASCIIString()
+            val key = "tray:" + target.connectionAddress
             val saved = prefs.getString(key, null)
             tray = saved?.takeIf(profile.trays::contains)
-            prefs.edit().putString("printerAddress", target.endpoint.toASCIIString()).putString("outputRoute", "wifi").apply()
+            prefs.edit().putString("printerAddress", target.connectionAddress).putString("outputRoute", "wifi").apply()
             rebuild()
             showStatus(if (saved != null && tray == null) "Saved paper source is unavailable. Using printer default."
                 else "${profile.name} · ${profile.status}")
@@ -1078,7 +1192,8 @@ class MainActivity : Activity() {
             pcTray = prefs.getString("pcTray:${target.address}:${profile.selected}", null)
                 ?.takeIf { id -> profile.trays.any { it.id == id } }
             outputRoute = "pc"
-            prefs.edit().putString("pcAddress", target.address).putString("pcPrinter:${target.address}", profile.selected)
+            prefs.edit().putStringSet("pcHosts", (prefs.getStringSet("pcHosts", emptySet()).orEmpty() + target.address).take(64).toSet())
+                .putString("pcAddress", target.address).putString("pcPrinter:${target.address}", profile.selected)
                 .putString("outputRoute", "pc").apply()
             rebuild()
             showStatus(profile.problem ?: profile.label)
@@ -1131,7 +1246,7 @@ class MainActivity : Activity() {
         val sources = listOf("Printer default") + profile.trays
         choose("Paper source", sources, (profile.trays.indexOf(tray) + 1)) {
             tray = if (it == 0) null else profile.trays[it - 1]
-            prefs.edit().putString("tray:" + target.endpoint.toASCIIString(), tray).apply()
+            prefs.edit().putString("tray:" + target.connectionAddress, tray).apply()
             rebuild()
         }
     }
@@ -1151,7 +1266,7 @@ class MainActivity : Activity() {
                 val current = target.info()
                 val plan: (Int) -> Side = { plannedSide(request, it, current, source) }
                 val ids = wifiPrint(target, current, request, source, workspace, plan)
-                ids.forEach { prefs.edit().putBoolean("ippJob:${target.endpoint}:$it", true).apply() }
+                ids.forEach { prefs.edit().putBoolean("ippJob:${target.connectionAddress}:$it", true).apply() }
                 val saved = runCatching { saveSnapshot(request, plan(0), current.name, source) }.isSuccess
                 ids to saved
             }) { (ids, saved) ->
@@ -1217,7 +1332,7 @@ class MainActivity : Activity() {
             if (jobs.isEmpty()) return@printerQuery emptyQueue()
             choose("Wi-Fi print queue", jobs.map { "#${it.id} · ${it.name} · ${it.status}" }) { index ->
                 val item = jobs[index]
-                val ours = prefs.getBoolean("ippJob:${target.endpoint}:${item.id}", false) && item.name == "NicePrint"
+                val ours = prefs.getBoolean("ippJob:${target.connectionAddress}:${item.id}", false) && item.name == "NicePrint"
                 if (item.active && ours) confirmCancel {
                     printerQuery({ target.cancel(item.id) }) { showStatus("Cancel request sent.") }
                 }
