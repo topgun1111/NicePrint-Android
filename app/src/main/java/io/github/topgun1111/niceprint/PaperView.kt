@@ -19,6 +19,8 @@ internal class PaperView(context: Context) : View(context) {
     var onPageMenu: (Int) -> Unit = {}
     var onSide: (Int) -> Unit = {}
     var onZoom: () -> Unit = {}
+    var onInteractionFinished: () -> Unit = {}
+    val adjustingPage get() = editing
     var onPlacement: (Int, Box) -> Unit = { _, _ -> }
     var selection: Selection? = null
     var slots = emptyList<Slot>()
@@ -161,9 +163,11 @@ internal class PaperView(context: Context) : View(context) {
                     gestures.onTouchEvent(cancellation)
                     cancellation.recycle()
                     invalidate()
+                    onInteractionFinished()
                     return true
                 }
                 editing = false
+                onInteractionFinished()
             }
         }
         gestures.onTouchEvent(event)

@@ -165,6 +165,13 @@ internal val Paper.ippName: String get() = when (this) {
     Paper.LEGAL -> "na_legal_8.5x14in"
 }
 
+internal val Paper.ippDimensions: Pair<Int, Int> get() = when (this) {
+    Paper.A4 -> 21000 to 29700
+    Paper.A3 -> 29700 to 42000
+    Paper.LETTER -> 21590 to 27940
+    Paper.LEGAL -> 21590 to 35560
+}
+
 internal data class IppMedia(val paper: Paper, val tray: String?, val margins: Margins?, val width: Int, val length: Int) {
     fun printable(landscape: Boolean): Margins? = margins?.let {
         if (landscape) Margins(it.bottom, it.left, it.top, it.right) else it
@@ -268,7 +275,7 @@ internal class IppClient(address: String) {
         if (tray == null) template += keyword("media", paper.ippName)
         else {
             require(profile.jobAttributes.isEmpty() || "media-col" in profile.jobAttributes) { "The printer does not accept tray selection." }
-            val size = profile.media(paper, tray)?.let { it.width to it.length } ?: paper.ippSize()
+            val size = profile.media(paper, tray)?.let { it.width to it.length } ?: paper.ippDimensions
             template += IppAttribute("media-col", IppValue.collection(
                 IppAttribute("media-size", IppValue.collection(
                     IppAttribute("x-dimension", IppValue.number(size.first)),
@@ -347,16 +354,11 @@ internal class IppClient(address: String) {
         val size = IppGroup(PRINTER, group.get("media-size").firstOrNull()?.members.orEmpty())
         val x = size.number("x-dimension") ?: return null
         val y = size.number("y-dimension") ?: return null
-        val paper = Paper.entries.firstOrNull { it.ippSize() == x to y } ?: return null
+        val paper = Paper.entries.firstOrNull { it.ippDimensions == (x to y) } ?: return null
         val margin = listOf("left", "top", "right", "bottom").map { group.number("media-$it-margin") }
         val printable = if (margin.all { it != null && it in 0..5000 }) margin.map { it!! * 72f / 2540f }
             .let { Margins(it[0], it[1], it[2], it[3]) } else null
         return IppMedia(paper, group.text("media-source"), printable, x, y)
-    }
-
-    private fun Paper.ippSize() = when (this) {
-        Paper.A4 -> 21000 to 29700; Paper.A3 -> 29700 to 42000
-        Paper.LETTER -> 21590 to 27940; Paper.LEGAL -> 21590 to 35560
     }
 
     private fun requested(vararg attributes: String) = IppAttribute("requested-attributes", attributes.map { IppValue.text(KEYWORD, it) })

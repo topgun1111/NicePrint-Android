@@ -208,6 +208,7 @@ class MainActivity : Activity() {
             onSide = ::moveSide
             onZoom = ::updateFooter
             onPlacement = { page, rect -> edit(page) { it.copy(placement = rect) } }
+            onInteractionFinished = { if (!busy) nextTask() }
         }
         root.addView(middle, LinearLayout.LayoutParams(-1, 0, 1f))
         val footer = column().apply {
@@ -845,9 +846,9 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun saveSnapshot(request: Job): File = Snapshots.save(request, history).also {
-        SnapshotProvider.invalidate(this)
-    }
+    private fun saveSnapshot(request: Job, firstSide: Side = request.layout.plan(0),
+                             destination: String? = null, paperSource: String? = null): File =
+        Snapshots.save(request, history, firstSide, destination, paperSource).also { SnapshotProvider.invalidate(this) }
 
     private fun manualSnapshot() {
         if (pages.isEmpty()) return showStatus("Add files to save a snapshot")
@@ -868,8 +869,9 @@ class MainActivity : Activity() {
         val manager = getSystemService(PrintManager::class.java)
         if (manager == null) return showStatus("Android printing is unavailable")
         try {
-            val print = manager.print("NicePrint", Printer(submission, disk), printDefaults(submission))
-            watchPrint(print, submission)
+            val adapter = Printer(submission, disk)
+            val print = manager.print("NicePrint", adapter, printDefaults(submission))
+            watchPrint(print, submission, adapter)
         } catch (error: Exception) {
             showStatus(error.message ?: "Could not start Android printing")
         }
@@ -1013,7 +1015,9 @@ class MainActivity : Activity() {
                         }
                         val id = target.print(file, request, current, source, if (raster == null) "application/pdf" else "image/pwg-raster")
                         if (id != null) prefs.edit().putBoolean("ippJob:${target.endpoint}:$id", true).apply()
-                        id to runCatching { saveSnapshot(request) }.isSuccess
+                        id to runCatching {
+                            saveSnapshot(request, plannedSide(request, 0, current, source), current.name, source)
+                        }.isSuccess
                     } finally {
                         file.delete()
                     }
@@ -1081,14 +1085,19 @@ class MainActivity : Activity() {
             .setNegativeButton("Keep", null).setPositiveButton("Cancel job") { _, _ -> action() }.show()
     }
 
-    private fun watchPrint(print: PrintJob, request: Job, remaining: Int = 600) {
+    private fun watchPrint(print: PrintJob, request: Job, adapter: Printer, remaining: Int = 600) {
         if (isDestroyed || remaining <= 0) return
         if (print.isCancelled || print.isFailed) return
         if (print.isQueued || print.isStarted || print.isCompleted || print.isBlocked) {
             val id = print.id ?: return
-            val actualCopies = print.info.copies.coerceIn(1, 99)
+            val info = print.info
+            val actualCopies = info.copies.coerceIn(1, 99)
+            val attributes = info.attributes
+            val destination = info.printerId?.localId
             if (backgroundPrints.add(id)) disk.execute {
-                val result = runCatching { saveSnapshot(request.copy(copies = actualCopies)) }
+                val result = runCatching {
+                    saveSnapshot(observedPrintJob(request, attributes, actualCopies), adapter.plan(0, attributes), destination)
+                }
                 runOnUiThread {
                     if (!isDestroyed) showStatus(if (result.isSuccess) "Print submitted. Snapshot saved."
                         else "Print submitted. Snapshot could not be saved.")
@@ -1096,7 +1105,7 @@ class MainActivity : Activity() {
             }
             return
         }
-        paper.postDelayed({ watchPrint(print, request, remaining - 1) }, 750)
+        paper.postDelayed({ watchPrint(print, request, adapter, remaining - 1) }, 750)
     }
 
     private fun export(png: Boolean) {
@@ -1209,7 +1218,7 @@ class MainActivity : Activity() {
     }
 
     private fun processCapturedJobs() {
-        if (!capturePending || busy || isDestroyed) return
+        if (!capturePending || busy || isDestroyed || paper.adjustingPage) return
         capturePending = false
         busy = true
         val existing = pages.map(Page::file).toHashSet()
@@ -1221,6 +1230,10 @@ class MainActivity : Activity() {
             runOnUiThread {
                 if (isDestroyed) return@runOnUiThread
                 busy = false
+                if (paper.adjustingPage) {
+                    capturePending = true
+                    return@runOnUiThread
+                }
                 val accepted = incoming.filter { it.second.isSuccess }
                 val received = accepted.flatMap { it.second.getOrThrow() }
                 if (received.isNotEmpty()) {

@@ -52,7 +52,7 @@ internal class Printer(private val job: Job, private val worker: Executor) : Pri
         }
     }
 
-    private fun plan(index: Int, attributes: PrintAttributes?): Side {
+    fun plan(index: Int, attributes: PrintAttributes?): Side {
         val media = attributes?.mediaSize ?: return job.layout.plan(index)
         val size = Size((media.widthMils * .072f).roundToInt(), (media.heightMils * .072f).roundToInt())
         val margins = attributes.minMargins?.let {
@@ -77,4 +77,27 @@ internal fun printDefaults(job: Job): PrintAttributes {
         else -> PrintAttributes.DUPLEX_MODE_LONG_EDGE
     }
     return PrintAttributes.Builder().setMediaSize(media).setDuplexMode(duplex).build()
+}
+
+internal fun observedPrintJob(job: Job, attributes: PrintAttributes?, copies: Int): Job {
+    val media = attributes?.mediaSize ?: return job.copy(copies = copies)
+    val portrait = media.asPortrait()
+    val paper = when (portrait.id) {
+        PrintAttributes.MediaSize.ISO_A4.id -> Paper.A4
+        PrintAttributes.MediaSize.ISO_A3.id -> Paper.A3
+        PrintAttributes.MediaSize.NA_LETTER.id -> Paper.LETTER
+        PrintAttributes.MediaSize.NA_LEGAL.id -> Paper.LEGAL
+        else -> Paper.entries.firstOrNull {
+            val size = it.ippDimensions
+            kotlin.math.abs(size.first / 2.54 - portrait.widthMils) <= 3 &&
+                kotlin.math.abs(size.second / 2.54 - portrait.heightMils) <= 3
+        } ?: job.options.paper
+    }
+    val mode = attributes.duplexMode
+    return job.copy(options = job.options.copy(
+        paper = paper,
+        orientation = if (media.isPortrait) Orientation.PORTRAIT else Orientation.LANDSCAPE,
+        duplex = if (mode == 0) job.options.duplex else mode != PrintAttributes.DUPLEX_MODE_NONE,
+        shortEdge = if (mode == 0) job.options.shortEdge else mode == PrintAttributes.DUPLEX_MODE_SHORT_EDGE
+    ), copies = copies)
 }

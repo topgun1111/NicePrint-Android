@@ -10,8 +10,8 @@ import kotlin.math.roundToInt
 
 internal data class RasterResolution(val x: Int, val y: Int)
 internal data class RasterMode(val resolution: RasterResolution, val gray: Boolean, val sheetBack: String) {
-    fun width(paper: Paper) = (paper.width * resolution.x / 72f).roundToInt()
-    fun height(paper: Paper) = (paper.height * resolution.y / 72f).roundToInt()
+    fun width(paper: Paper) = (paper.ippDimensions.first.toLong() * resolution.x / 2540.0).roundToInt()
+    fun height(paper: Paper) = (paper.ippDimensions.second.toLong() * resolution.y / 2540.0).roundToInt()
 }
 
 internal object PwgRaster {
@@ -65,7 +65,6 @@ internal object PwgRaster {
             putInt(272, if (duplex) 1 else 0)
             putInt(276, mode.resolution.x)
             putInt(280, mode.resolution.y)
-            putInt(340, 1)
             putInt(352, paper.width)
             putInt(356, paper.height)
             putInt(368, if (tumble) 1 else 0)

@@ -13,12 +13,14 @@ import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
+import kotlin.math.roundToInt
 
 internal object Snapshots {
     private val extensions = setOf(".pdf", ".png", ".jpg", ".jpeg", ".bmp", ".webp")
     private val paperKinds = mapOf(Paper.A4 to 9, Paper.LETTER to 1, Paper.A3 to 8, Paper.LEGAL to 5)
 
-    fun save(job: Job, folder: File): File {
+    fun save(job: Job, folder: File, firstSide: Side = job.layout.plan(0),
+             printer: String? = null, tray: String? = null): File {
         folder.mkdirs()
         val files = job.pages.map(Page::file).distinct()
         val suffixes = files.map { if (it.extension == "webp") ".png" else "." + it.extension }
@@ -31,11 +33,13 @@ internal object Snapshots {
             .put("Grayscale", settings.grayscale).put("Lighten", settings.lighten).put("PageTags", settings.tags)
             .put("FrontGrid", grid(settings.front)).put("BackGrid", grid(settings.back))
         val paper = settings.paper
+        val media = paper.ippDimensions
         val sheet = JSONObject().put("Name", paper.name).put("RawKind", paperKinds.getValue(paper))
-            .put("Width", (paper.width / .72f).toInt()).put("Height", (paper.height / .72f).toInt())
+            .put("Width", (media.first / 25.4).roundToInt()).put("Height", (media.second / 25.4).roundToInt())
         val desktopSettings = JSONObject().put("Layout", layout).put("Copies", job.copies)
             .put("Sides", if (!settings.usesDuplex) 0 else if (settings.shortEdge) 2 else 1)
-            .put("Paper", sheet).put("Printer", JSONObject.NULL).put("Tray", JSONObject.NULL)
+            .put("Paper", sheet).put("Printer", printer ?: JSONObject.NULL)
+            .put("Tray", tray?.let { JSONObject().put("Name", it).put("RawKind", 0) } ?: JSONObject.NULL)
         val pages = JSONArray()
         job.pages.forEach { page ->
             val item = JSONObject().put("Asset", files.indexOf(page.file)).put("JobName", page.name)
@@ -52,7 +56,7 @@ internal object Snapshots {
         val final = File(folder, "Print-" + stamp + "-" + UUID.randomUUID().toString().take(8) + ".niceprint")
         val temporary = File(folder, final.name + ".tmp")
         try {
-            val preview = previewBitmap(job, job.layout.plan(0))
+            val preview = previewBitmap(job, firstSide)
             val cover = try {
                 Bitmap.createScaledBitmap(preview, 224, (224f * preview.height / preview.width).toInt(), true)
             } finally {
