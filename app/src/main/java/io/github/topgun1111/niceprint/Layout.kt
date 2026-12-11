@@ -122,7 +122,9 @@ internal class Layout(private val pages: List<PageGeometry>, val options: Option
                     val fittedSlots = slots.map { slot ->
                         if (slot.index < 0) return@map slot
                         val page = pages[slot.index]
-                        var area = page.content(slot.box, options).area
+                        // A single-page sheet keeps its paper orientation during manual image edits.
+                        var area = if (grid.capacity == 1) fit(page.size, slot.box).area
+                            else page.content(slot.box, options).area
                         var fitted = slot
                         if (grid.capacity > 1 && options.mode != Mode.BOOKLET && page.canAutoRotate) {
                             val turnedArea = page.content(slot.box, options, autoTurn = 1).area

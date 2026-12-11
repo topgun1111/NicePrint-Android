@@ -77,6 +77,13 @@ class LayoutTest {
         assertEquals(listOf(0, 1), side.slots.map { it.index })
     }
 
+    @Test fun manualRotationDoesNotReorientSinglePagePaper() {
+        val page = PageGeometry(Size(600, 900), photo = true, turns = 1, rotationLocked = true)
+        val side = Layout(listOf(page), Options(mode = Mode.ONE)).plan(0)
+        assertTrue(side.size.w < side.size.h)
+        assertEquals(0, side.slots.single().autoTurn)
+    }
+
     @Test fun noEnlargementKeepsPhysicalImageSize() {
         val result = fit(Size(72, 144), Box(0f, 0f, 300f, 500f), enlarge = false)
         assertEquals(Box(114f, 178f, 72f, 144f), result)
