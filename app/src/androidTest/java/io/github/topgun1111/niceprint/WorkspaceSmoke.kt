@@ -36,6 +36,19 @@ class WorkspaceSmoke : Instrumentation() {
         val root = File(context.cacheDir, "smoke-" + UUID.randomUUID()).apply { mkdirs() }
         try {
             checkAutoRotation(root)
+            val servers = org.json.JSONArray("""[{"ip":"100.70.0.11","ok":true},{"ip":"192.168.1.20","ok":false},{"ip":"8.8.8.8","ok":true}]""")
+            val peers = org.json.JSONArray("""[{"ip":"192.168.1.20","ips":["100.70.0.11","100.70.0.12","100.70.0.13"]}]""")
+            check(PcSharePeers.candidates(servers, peers, org.json.JSONArray("""["100.70.0.13"]""")) ==
+                listOf("100.70.0.11", "192.168.1.20", "100.70.0.12"))
+            val independent = PcPrinterDiscovery(context)
+            independent.remember("100.70.0.11", explicit = true)
+            check("100.70.0.11" in PcPrinterDiscovery(context).saved())
+            independent.remove("100.70.0.11")
+            independent.remember("100.70.0.11")
+            check("100.70.0.11" !in PcPrinterDiscovery(context).saved())
+            independent.remember("100.70.0.11", explicit = true)
+            check("100.70.0.11" in independent.saved())
+            independent.remove("100.70.0.11")
             val pdf = File(root, "fixture.pdf")
             val red = fixture(root, "red.png", Color.RED)
             val blue = fixture(root, "blue.png", Color.BLUE)

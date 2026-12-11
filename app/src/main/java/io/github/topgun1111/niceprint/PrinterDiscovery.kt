@@ -101,10 +101,15 @@ internal object PrinterLanSearch {
 
     fun peer(host: String): SharePeer? {
         if (privateIpv4(host) != host) return null
-        for (port in 8765..8769) {
+        for (port in 8765..8784) {
             if (Thread.currentThread().isInterrupted) return null
-            val open = runCatching { Socket().use { it.connect(InetSocketAddress(host, port), 180) } }.isSuccess
-            if (open) runCatching { PcSharePeers.probe(host, port) }.getOrNull()?.let { return it }
+            try {
+                Socket().use { it.connect(InetSocketAddress(host, port), 250) }
+                runCatching { PcSharePeers.probe(host, port) }.getOrNull()?.let { return it }
+            } catch (error: java.net.ConnectException) {
+                // Like PCShare, keep trying on connection refused, stop on an unreachable host.
+                if (!error.message.orEmpty().contains("refused", true) && !error.message.orEmpty().contains("ECONNREFUSED", true)) return null
+            } catch (_: Exception) { return null }
         }
         return null
     }

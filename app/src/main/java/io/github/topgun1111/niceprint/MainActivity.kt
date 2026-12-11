@@ -44,6 +44,7 @@ class MainActivity : Activity() {
     }
     private val history by lazy { File(filesDir, "snapshots").apply { mkdirs() } }
     private val prefs by lazy { getSharedPreferences("layout", MODE_PRIVATE) }
+    private val pcDiscovery by lazy { PcPrinterDiscovery(applicationContext) }
     private lateinit var paper: PaperView
     private lateinit var status: TextView
     private lateinit var summary: TextView
@@ -999,14 +1000,9 @@ class MainActivity : Activity() {
         val failed = linkedMapOf<String, String>()
         val wifiCards = linkedMapOf<String, DiscoveredPrinter>()
         val peerCards = linkedMapOf<String, SharePeer>()
-        val remembered = prefs.getStringSet("pcHosts", emptySet()).orEmpty().toMutableSet()
-        prefs.getString("pcAddress", null)?.let(remembered::add)
-        fun remember(host: String) {
-            if (remembered.size < 64 && remembered.add(host))
-                prefs.edit().putStringSet("pcHosts", remembered.toSet()).apply()
-        }
+        fun remember(host: String) { pcDiscovery.remember(host) }
         fun openPc(host: String, name: String) {
-            remember(host); dialog.dismiss(); connectPc(host, name, printAfter)
+            pcDiscovery.remember(host, explicit = true); dialog.dismiss(); connectPc(host, name, printAfter)
         }
         fun openWifi(address: String) {
             dialog.dismiss(); connectPrinter(address, printAfter)
@@ -1025,7 +1021,7 @@ class MainActivity : Activity() {
             return box
         }
         fun chip(box: LinearLayout, name: String, tag: String, filled: Boolean, click: () -> Unit) {
-            box.addView(action("$name  ·  $tag", filled, click), LinearLayout.LayoutParams(-2, -2).apply {
+            box.addView(action(if (tag.isBlank()) name else "$name  ·  $tag", filled, click), LinearLayout.LayoutParams(-2, -2).apply {
                 topMargin = dp(4)
             })
         }
@@ -1039,8 +1035,11 @@ class MainActivity : Activity() {
                 profile.names.forEach { name -> chip(box, name, "PC print service", true) { openPc(host, name) } }
                 profile.problem?.let { box.addView(text(it, 12f, muted)) }
             }
-            failed.filterKeys { it !in pcCards }.forEach { (host, why) ->
-                group(host, PcSharePeers.via(host), why)
+            failed.filterKeys { it !in pcCards }.forEach { (host, _) ->
+                val box = group(host, PcSharePeers.via(host), "Offline")
+                chip(box, "Remove address", "", false) {
+                    pcDiscovery.remove(host); failed.remove(host); draw()
+                }
             }
             peerCards.values.forEach { peer ->
                 if (peer.host !in pcCards || peer.printers.isNotEmpty()) {
@@ -1092,7 +1091,6 @@ class MainActivity : Activity() {
                 message.text = "Choose a printer."
             }
             nsd = runCatching { WifiPrinterDiscovery(this, ::wifiFound).also { it.start() } }.getOrNull()
-            val saved = remembered.toList()
             tasks += lanSearch.submit {
                 try { PrinterLanSearch.pc(this, ::pcFound) } finally { finishSearch() }
             }
@@ -1103,6 +1101,7 @@ class MainActivity : Activity() {
                 try {
                     PrinterLanSearch.peers(this) { peer ->
                         onUi { peerCards[peer.host] = peer; draw() }
+                        peer.addresses.forEach { pcDiscovery.remember(it) }
                         // Probe only advertised Tailscale IPs, never sweep the tailnet.
                         peer.addresses.filter { it != peer.host && PcSharePeers.via(it) == "Tailscale" }.forEach { host ->
                             runCatching { PcPrint(host, timeout = 1800).info() }.onSuccess { pcFound(host, it) }
@@ -1112,14 +1111,9 @@ class MainActivity : Activity() {
             }
             tasks += lanSearch.submit {
                 try {
-                    saved.forEach { host ->
-                        if (Thread.currentThread().isInterrupted) return@submit
-                        runCatching { PcPrint(host, timeout = 1800).info() }
-                            .onSuccess { pcFound(host, it) }.onFailure { error ->
-                                onUi { if (host !in pcCards) { failed[host] = error.message?.take(160) ?: "No printer access"; draw() } }
-                            }
-                        PrinterLanSearch.peer(host)?.let { peer -> onUi { peerCards[peer.host] = peer; draw() } }
-                    }
+                    pcDiscovery.scanKnown(::pcFound, { host ->
+                        onUi { if (host !in pcCards && host in pcDiscovery.saved()) { failed[host] = "Offline"; draw() } }
+                    }, { peer -> onUi { peerCards[peer.host] = peer; draw() } })
                     prefs.getString("printerAddress", null)?.let { address ->
                         runCatching { IppClient.fromAddress(address).info() }.onSuccess { profile ->
                             if (!address.startsWith("pcshare://")) wifiFound(DiscoveredPrinter(address, profile.name))
@@ -1156,7 +1150,10 @@ class MainActivity : Activity() {
                 else "Enter a local IPv4 address, or an IPP or IPPS URL.")
             .setNegativeButton("Cancel", null).setPositiveButton("Connect") { _, _ ->
                 val address = input.text.toString().trim()
-                if (pcMode) connectPc(address, null, printAfter) else connectPrinter(address, printAfter)
+                if (pcMode) {
+                    pcDiscovery.remember(address, explicit = true)
+                    connectPc(address, null, printAfter)
+                } else connectPrinter(address, printAfter)
             }.show()
     }
 
@@ -1199,6 +1196,7 @@ class MainActivity : Activity() {
                 return@work
             }
             if (profile.selected == null) return@work showStatus("The PC has no available Windows printer.")
+            pcDiscovery.remember(target.address, explicit = true)
             pc = target
             pcProfile = profile
             pcTray = prefs.getString("pcTray:${target.address}:${profile.selected}", null)

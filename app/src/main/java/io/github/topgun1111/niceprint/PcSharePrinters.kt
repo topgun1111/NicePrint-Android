@@ -38,11 +38,11 @@ internal data class SharePeer(val name: String, val host: String, val port: Int,
                               val addresses: List<String>, val printers: List<SharePrinter>)
 
 internal object PcSharePeers {
-    private fun get(host: String, port: Int, path: String): String {
-        require(privateIpv4(host) == host && port in 1..65535)
+    private fun get(host: String, port: Int, path: String, local: Boolean = false): String {
+        require((privateIpv4(host) == host || local && host == "127.0.0.1") && port in 1..65535)
         val connection = URI("http://$host:$port$path").toURL().openConnection(Proxy.NO_PROXY) as HttpURLConnection
         try {
-            connection.connectTimeout = 1100
+            connection.connectTimeout = if (local) 250 else 1100
             connection.readTimeout = 2500
             connection.instanceFollowRedirects = false
             require(connection.responseCode == 200)
@@ -78,5 +78,45 @@ internal object PcSharePeers {
         return SharePeer(hello.optString("name").ifBlank { host }, host, port, addresses, printers)
     }
 
-    fun via(host: String) = if (host.substringBefore('.') == "100") "Tailscale" else "Wi-Fi"
+    // Optional, read-only bootstrap from PCShare's existing discovery table on this phone.
+    // The service may not be installed/running. NicePrint never binds its ports or needs its root token.
+    fun localCandidates(): List<String> {
+        for (port in 8765..8784) {
+            if (Thread.currentThread().isInterrupted) return emptyList()
+            val hello = runCatching {
+                JSONObject(get("127.0.0.1", port, "/p/hello", local = true))
+            }.getOrNull() ?: continue
+            if (hello.optString("app") != "lanshare" || hello.optString("id").isBlank()) continue
+            val servers = runCatching {
+                JSONArray(get("127.0.0.1", port, "/api/pcprintservers", local = true))
+            }.getOrDefault(JSONArray())
+            val peers = runCatching {
+                JSONObject(get("127.0.0.1", port, "/api/diag", local = true)).optJSONArray("peers")
+            }.getOrNull() ?: JSONArray()
+            return candidates(servers, peers, hello.optJSONArray("ips") ?: JSONArray())
+        }
+        return emptyList()
+    }
+
+    internal fun candidates(servers: JSONArray, peers: JSONArray, own: JSONArray): List<String> {
+        val result = linkedSetOf<String>()
+        fun add(raw: String) { privateIpv4(raw)?.let(result::add) }
+        // Reachable PC Print addresses first; keep offline remembered addresses for later networks.
+        for (online in listOf(true, false)) {
+            for (i in 0 until minOf(servers.length(), 128)) {
+                val item = servers.optJSONObject(i) ?: continue
+                if (item.optBoolean("ok") == online) add(item.optString("ip"))
+            }
+        }
+        for (i in 0 until minOf(peers.length(), 128)) {
+            val item = peers.optJSONObject(i) ?: continue
+            add(item.optString("ip"))
+            val ips = item.optJSONArray("ips") ?: continue
+            for (j in 0 until minOf(ips.length(), 16)) add(ips.optString(j))
+        }
+        val ownIps = (0 until minOf(own.length(), 64)).mapNotNull { privateIpv4(own.optString(it)) }.toSet()
+        return result.filterNot { it in ownIps }.take(64)
+    }
+
+    fun via(host: String) = if (privateIpv4(host) != null && privateIpv4(host, false) == null) "Tailscale" else "Wi-Fi"
 }
