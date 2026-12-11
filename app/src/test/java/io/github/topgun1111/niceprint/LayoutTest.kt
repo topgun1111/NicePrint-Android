@@ -8,7 +8,7 @@ class LayoutTest {
     private val landscape = Size(800, 600)
 
     @Test fun eightPagesInAsymmetricDuplex() {
-        val layout = Layout(List(8) { portrait }, Options(mode = Mode.TWO_PLUS_ONE))
+        val layout = Layout(List(8) { PageGeometry(portrait) }, Options(mode = Mode.TWO_PLUS_ONE))
         assertEquals(listOf(listOf(0, 1), listOf(2), listOf(3, 4), listOf(5), listOf(6, 7)),
             (0 until layout.sideCount).map(layout::indexes))
         assertEquals(4, layout.sideOf(7))
@@ -16,7 +16,7 @@ class LayoutTest {
     }
 
     @Test fun bookletPadsAndImposesFivePages() {
-        val layout = Layout(List(5) { portrait }, Options(mode = Mode.BOOKLET))
+        val layout = Layout(List(5) { PageGeometry(portrait) }, Options(mode = Mode.BOOKLET))
         assertEquals(listOf(listOf(-1, 0), listOf(1, -1), listOf(-1, 2), listOf(3, 4)),
             (0 until layout.sideCount).map(layout::indexes))
         assertTrue(layout.plan(0).size.let { it.w > it.h })
@@ -24,7 +24,7 @@ class LayoutTest {
     }
 
     @Test fun fixedGridKeepsItsDirectionWhenPaperRotates() {
-        val layout = Layout(List(2) { portrait }, Options(mode = Mode.STACKED, orientation = Orientation.LANDSCAPE))
+        val layout = Layout(List(2) { PageGeometry(portrait) }, Options(mode = Mode.STACKED, orientation = Orientation.LANDSCAPE))
         val sheet = layout.plan(0)
         assertEquals(Grid(1, 2), sheet.grid)
         assertTrue(sheet.size.w > sheet.size.h)
@@ -33,7 +33,7 @@ class LayoutTest {
     }
 
     @Test fun customBackGridAndPaperMargins() {
-        val layout = Layout(listOf(portrait, landscape, portrait, landscape, portrait),
+        val layout = Layout(listOf(portrait, landscape, portrait, landscape, portrait).map { PageGeometry(it) },
             Options(mode = Mode.CUSTOM, duplex = true, front = Grid(2, 1), back = Grid(1, 3)))
         assertEquals(listOf(0, 1), layout.indexes(0))
         assertEquals(listOf(2, 3, 4), layout.indexes(1))
@@ -43,6 +43,38 @@ class LayoutTest {
         assertEquals(40f, sheet.slots.first().box.y, 0f)
         val bottom = sheet.slots.last().box
         assertEquals(sheet.size.h - 8f, bottom.y + bottom.h, .001f)
+    }
+
+    @Test fun autoTwoUpKeepsMatchedPhotosUprightWhenCoverageIsEqual() {
+        val settings = Options(mode = Mode.TWO)
+        val tall = Layout(List(2) { PageGeometry(Size(600, 900), photo = true) }, settings).plan(0)
+        assertEquals(Grid(2, 1), tall.grid)
+        assertTrue(tall.size.w > tall.size.h)
+        assertEquals(listOf(0, 0), tall.slots.map { it.autoTurn })
+        val wide = Layout(List(2) { PageGeometry(Size(900, 600), photo = true) }, settings).plan(0)
+        assertEquals(Grid(1, 2), wide.grid)
+        assertTrue(wide.size.w < wide.size.h)
+        assertEquals(listOf(0, 0), wide.slots.map { it.autoTurn })
+    }
+
+    @Test fun twoAcrossRotatesWidePhotosOnlyWhenAllowed() {
+        val photo = PageGeometry(Size(900, 600), photo = true)
+        val settings = Options(mode = Mode.ACROSS, orientation = Orientation.PORTRAIT)
+        val side = Layout(List(2) { photo }, settings).plan(0)
+        assertEquals(Grid(2, 1), side.grid)
+        assertEquals(listOf(1, 1), side.slots.map { it.autoTurn })
+        val slot = side.slots.first()
+        assertTrue(photo.content(slot.box, settings, slot.autoTurn).h > photo.content(slot.box, settings).h)
+
+        val locked = Layout(listOf(photo.copy(rotationLocked = true), photo.copy(photo = false)), settings).plan(0)
+        assertEquals(listOf(0, 0), locked.slots.map { it.autoTurn })
+    }
+
+    @Test fun mixedTwoUpTurnsOnlyThePhotoThatGainsArea() {
+        val photos = listOf(PageGeometry(Size(600, 900), photo = true), PageGeometry(Size(900, 600), photo = true))
+        val side = Layout(photos, Options(mode = Mode.TWO)).plan(0)
+        assertEquals(1, side.slots.sumOf { it.autoTurn })
+        assertEquals(listOf(0, 1), side.slots.map { it.index })
     }
 
     @Test fun noEnlargementKeepsPhysicalImageSize() {

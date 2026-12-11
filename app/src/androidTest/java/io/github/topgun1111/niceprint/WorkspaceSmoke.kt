@@ -35,6 +35,7 @@ class WorkspaceSmoke : Instrumentation() {
         check(screen.window.decorView.isShown) { "Workspace did not open." }
         val root = File(context.cacheDir, "smoke-" + UUID.randomUUID()).apply { mkdirs() }
         try {
+            checkAutoRotation(root)
             val pdf = File(root, "fixture.pdf")
             val red = fixture(root, "red.png", Color.RED)
             val blue = fixture(root, "blue.png", Color.BLUE)
@@ -114,6 +115,39 @@ class WorkspaceSmoke : Instrumentation() {
             runOnMainSync { screen.finish() }
             repeat(50) { if (files.any(File::exists)) Thread.sleep(100) }
             check(files.none(File::exists)) { "Closing the editor left imported files." }
+        }
+    }
+
+    private fun checkAutoRotation(root: File) {
+        val photo = File(root, "wide.png")
+        val source = Bitmap.createBitmap(300, 200, Bitmap.Config.ARGB_8888)
+        try {
+            val canvas = android.graphics.Canvas(source)
+            canvas.drawColor(Color.RED)
+            val paint = android.graphics.Paint().apply { color = Color.BLUE }
+            canvas.drawRect(150f, 0f, 300f, 200f, paint)
+            photo.outputStream().use { check(source.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+        } finally { source.recycle() }
+
+        val pages = openPages(photo, "Wide photo")
+        val job = Job(pages + pages, Options(mode = Mode.ACROSS, orientation = Orientation.PORTRAIT))
+        val side = job.layout.plan(0)
+        check(side.slots.map { it.autoTurn } == listOf(1, 1))
+        val preview = previewBitmap(job, side)
+        try { checkTurnedColors(preview) } finally { preview.recycle() }
+
+        val pdf = File(root, "turned.pdf")
+        pdf.outputStream().use { writePdf(job, it, sequenceOf(0), { sideIndex -> job.layout.plan(sideIndex) }) }
+        val printed = imageFor(openPages(pdf, "Turned").single(), side.size.w, side.size.h, false)
+        try { checkTurnedColors(printed) } finally { printed.recycle() }
+    }
+
+    private fun checkTurnedColors(image: Bitmap) {
+        for (x in listOf(image.width / 4, image.width * 3 / 4)) {
+            val top = image.getPixel(x, image.height * 2 / 5)
+            val bottom = image.getPixel(x, image.height * 3 / 5)
+            check(Color.red(top) > 180 && Color.blue(top) < 70)
+            check(Color.blue(bottom) > 180 && Color.red(bottom) < 70)
         }
     }
 

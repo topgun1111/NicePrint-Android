@@ -44,6 +44,7 @@ internal object Snapshots {
         job.pages.forEach { page ->
             val item = JSONObject().put("Asset", files.indexOf(page.file)).put("JobName", page.name)
                 .put("SourceIndex", page.number).put("Note", page.note).put("QuarterTurns", page.turns)
+            if (page.rotationLocked) item.put("RotationLocked", true)
             page.placement?.let {
                 item.put("Placement", JSONObject().put("X", it.x).put("Y", it.y)
                     .put("Width", it.w).put("Height", it.h))
@@ -137,7 +138,8 @@ internal object Snapshots {
                     val turns = entry.getInt("QuarterTurns")
                     val note = entry.getString("Note")
                     require(turns in 0..3 && note.length <= 120)
-                    current.copy(name = entry.getString("JobName"), note = note, turns = turns, placement = placement)
+                    current.copy(name = entry.getString("JobName"), note = note, turns = turns, placement = placement,
+                        rotationLocked = entry.optBoolean("RotationLocked"))
                 }
                 val saved = data.getJSONObject("Settings")
                 val layout = saved.getJSONObject("Layout")

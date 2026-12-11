@@ -24,11 +24,14 @@ import kotlin.math.roundToInt
 
 internal data class Page(
     val file: File, val name: String, val number: Int, val size: Size, val pdf: Boolean,
-    val turns: Int = 0, val note: String = "", val placement: Box? = null
-)
+    val turns: Int = 0, val note: String = "", val placement: Box? = null, val rotationLocked: Boolean = false
+) {
+    val geometry = PageGeometry(size, photo = !pdf, turns = turns, hasNote = note.isNotBlank(),
+        placement = placement, rotationLocked = rotationLocked)
+}
 
 internal data class Job(val pages: List<Page>, val options: Options, val copies: Int = 1) {
-    val layout = Layout(pages.map { it.size }, options)
+    val layout = Layout(pages.map { it.geometry }, options)
 }
 
 internal fun displayName(resolver: ContentResolver, uri: Uri): String =
@@ -146,16 +149,6 @@ internal fun imageFor(page: Page, width: Int, height: Int, printing: Boolean): B
     }
 }
 
-internal fun contentBox(page: Page, slot: Box, options: Options): Box {
-    val labelSpace = if (options.mode != Mode.BYPASS && (options.tags || page.note.isNotBlank())) 14f else 0f
-    val area = slot.copy(h = (slot.h - labelSpace).coerceAtLeast(1f))
-    val placement = page.placement?.takeUnless { options.mode == Mode.BYPASS }
-    val rotated = if (page.turns % 2 == 0) page.size else Size(page.size.h, page.size.w)
-    return placement?.let {
-        Box(area.x + it.x * area.w, area.y + it.y * area.h, area.w * it.w, area.h * it.h)
-    } ?: fit(rotated, area, options.enlarge || options.mode == Mode.BYPASS)
-}
-
 internal fun drawSide(canvas: Canvas, job: Job, side: Side, density: Float, printing: Boolean,
                       cancelled: () -> Boolean = { false }) {
     canvas.drawColor(Color.WHITE)
@@ -167,11 +160,12 @@ internal fun drawSide(canvas: Canvas, job: Job, side: Side, density: Float, prin
     if (options.lighten) colors.postConcat(ColorMatrix(floatArrayOf(
         .75f, 0f, 0f, 0f, 64f, 0f, .75f, 0f, 0f, 64f, 0f, 0f, .75f, 0f, 64f, 0f, 0f, 0f, 1f, 0f
     )))
-    for ((index, slot) in side.slots) {
+    for ((index, slot, autoTurn) in side.slots) {
         if (cancelled()) throw android.os.OperationCanceledException()
         if (index < 0) continue
-        val page = job.pages[index]
-        val rect = contentBox(page, slot, options)
+        val source = job.pages[index]
+        val page = if (autoTurn == 0) source else source.copy(turns = (source.turns + autoTurn) % 4)
+        val rect = page.geometry.content(slot, options)
         val bounds = slot.rect()
         canvas.save()
         canvas.clipRect(bounds)

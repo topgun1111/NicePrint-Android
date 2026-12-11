@@ -216,7 +216,7 @@ class MainActivity : Activity() {
         tool("□", "Fit whole paper") { paper.setZoom(1f) }
         rule()
         tool("↻", "Rotate paper") {
-            val landscape = job.layout.sideCount > 0 && job.layout.plan(index).size.let { it.w > it.h }
+            val landscape = job.layout.sideCount > 0 && editorSide(index).size.let { it.w > it.h }
             change(options.copy(orientation = if (landscape) Orientation.PORTRAIT else Orientation.LANDSCAPE))
         }
         tool("⚙", "Printer maintenance", ::printerMaintenance)
@@ -238,7 +238,7 @@ class MainActivity : Activity() {
             onPageMenu = { pageMenu(it) }
             onSide = ::moveSide
             onZoom = ::updateFooter
-            onPlacement = { page, rect -> edit(page) { it.copy(placement = rect) } }
+            onPlacement = { page, rect -> place(page, rect) }
             onInteractionFinished = { if (!busy) nextTask() }
         }
         root.addView(middle, LinearLayout.LayoutParams(-1, 0, 1f))
@@ -435,7 +435,7 @@ class MainActivity : Activity() {
         thumbnails.get(key)?.let { view.setImageBitmap(it); return }
         thumbnailWorker.execute {
             val bitmap = thumbnails.get(key) ?: runCatching {
-                val size = contentBox(page, Box(0f, 0f, 96f, 120f), Options())
+                val size = page.geometry.content(Box(0f, 0f, 96f, 120f), Options())
                 val image = imageFor(page, size.w.roundToInt().coerceAtLeast(1), size.h.roundToInt().coerceAtLeast(1), false)
                 if (page.turns == 0) image else {
                     val matrix = android.graphics.Matrix().apply { postRotate(90f * page.turns) }
@@ -512,7 +512,7 @@ class MainActivity : Activity() {
         "Printers…" to { printerMenu() }, "Print queue" to { printQueue() },
         "Check for updates…" to { checkUpdates() },
         "Recent Prints" to { recent() }, "Save editable snapshot" to { manualSnapshot() },
-        "Fill selected page" to { edit(selected) { it.copy(placement = full()) } },
+        "Fill selected page" to { place(selected, full()) },
         "Fill this side" to { fillSide() },
         "Reset selected page size" to { edit(selected) { it.copy(placement = null) } },
         "Undo page removal" to { undo() },
@@ -538,15 +538,15 @@ class MainActivity : Activity() {
     private fun pageMenu(page: Int) {
         select(page, true)
         val actions = listOf(
-            "Rotate left" to { edit(page) { it.copy(turns = (it.turns + 3) % 4, placement = null) } },
-            "Rotate right" to { edit(page) { it.copy(turns = (it.turns + 1) % 4, placement = null) } },
+            "Rotate left" to { rotatePage(page, 3) },
+            "Rotate right" to { rotatePage(page, 1) },
             "Move left on this side" to { swapDirection(page, -1, 0) },
             "Move right on this side" to { swapDirection(page, 1, 0) },
             "Move up on this side" to { swapDirection(page, 0, -1) },
             "Move down on this side" to { swapDirection(page, 0, 1) },
             "Move earlier in job" to { swap(page, page - 1) },
             "Move later in job" to { swap(page, page + 1) },
-            "Fill selected page" to { edit(page) { it.copy(placement = full()) } },
+            "Fill selected page" to { place(page, full()) },
             "Reset page size" to { edit(page) { it.copy(placement = null) } },
             "Edit note" to { tab = 2; panelOpen = true; arrange() },
             "Repeat page" to { duplicate(page) },
@@ -560,13 +560,26 @@ class MainActivity : Activity() {
     private fun full() = Box(0f, 0f, 1f, 1f)
     private fun fillSide() {
         if (job.layout.sideCount == 0 || options.mode == Mode.BYPASS) return
-        val current = job.layout.indexes(index).toSet()
-        pages = pages.mapIndexed { position, page -> if (position in current) page.copy(placement = full()) else page }
+        val slots = editorSide(index).slots.filter { it.index >= 0 }.associateBy { it.index }
+        pages = pages.mapIndexed { position, page ->
+            slots[position]?.let { page.copy(turns = (page.turns + it.autoTurn) % 4, placement = full()) } ?: page
+        }
         rebuild()
     }
 
+    private fun autoTurn(page: Int): Int =
+        editorSide(job.layout.sideOf(page)).slots.first { it.index == page }.autoTurn
+
+    private fun place(page: Int, box: Box) {
+        edit(page) { it.copy(turns = (it.turns + autoTurn(page)) % 4, placement = box) }
+    }
+
+    private fun rotatePage(page: Int, turn: Int) {
+        edit(page) { it.copy(turns = (it.turns + autoTurn(page) + turn) % 4, placement = null, rotationLocked = true) }
+    }
+
     private fun swapDirection(page: Int, dx: Int, dy: Int) {
-        val side = job.layout.plan(job.layout.sideOf(page))
+        val side = editorSide(job.layout.sideOf(page))
         val source = side.slots.first { it.index == page }.box
         val target = side.slots.filter { it.index >= 0 && it.index != page }.filter {
             if (dx != 0) it.box.y == source.y && (it.box.x - source.x) * dx > 0
@@ -660,9 +673,8 @@ class MainActivity : Activity() {
         paper.selection = slot?.let {
             val page = pages.getOrNull(it.index) ?: return@let null
             if (options.mode == Mode.BYPASS) return@let null
-            val reserved = if (options.tags || page.note.isNotBlank()) 14f else 0f
-            val area = it.box.copy(h = (it.box.h - reserved).coerceAtLeast(1f))
-            PaperView.Selection(it.index, area, contentBox(page, it.box, options))
+            val area = page.geometry.area(it.box, options)
+            PaperView.Selection(it.index, area, page.geometry.content(it.box, options, it.autoTurn))
         }
         paper.invalidate()
     }
@@ -1250,6 +1262,9 @@ class MainActivity : Activity() {
             rebuild()
         }
     }
+
+    private fun editorSide(side: Int): Side = plannedSide(job, side, printerProfile.takeIf { directOutput }, tray,
+        pcMargins(pcProfile.takeIf { outputRoute == "pc" }))
 
     private fun plannedSide(request: Job, side: Int, profile: IppProfile?, source: String?, fixed: Margins? = null): Side =
         request.layout.plan(side, mediaMargins = { landscape ->

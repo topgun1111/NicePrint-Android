@@ -33,11 +33,33 @@ internal data class Options(
 
 internal data class Box(val x: Float, val y: Float, val w: Float, val h: Float)
 internal data class Size(val w: Int, val h: Int)
-internal data class Slot(val index: Int, val box: Box)
+internal data class PageGeometry(
+    val size: Size, val photo: Boolean = false, val turns: Int = 0,
+    val hasNote: Boolean = false, val placement: Box? = null, val rotationLocked: Boolean = false
+) {
+    val canAutoRotate get() = photo && turns == 0 && placement == null && !rotationLocked
+
+    fun area(slot: Box, options: Options): Box {
+        val labelSpace = if (options.mode != Mode.BYPASS && (options.tags || hasNote)) 14f else 0f
+        return slot.copy(h = (slot.h - labelSpace).coerceAtLeast(1f))
+    }
+
+    fun content(slot: Box, options: Options, autoTurn: Int = 0): Box {
+        val area = area(slot, options)
+        val custom = placement?.takeUnless { options.mode == Mode.BYPASS }
+        if (custom != null) {
+            return Box(area.x + custom.x * area.w, area.y + custom.y * area.h, area.w * custom.w, area.h * custom.h)
+        }
+        val rotated = if ((turns + autoTurn) % 2 == 0) size else Size(size.h, size.w)
+        return fit(rotated, area, options.enlarge || options.mode == Mode.BYPASS)
+    }
+}
+
+internal data class Slot(val index: Int, val box: Box, val autoTurn: Int = 0)
 internal data class Side(val size: Size, val slots: List<Slot>, val grid: Grid)
 internal data class Margins(val left: Float, val top: Float, val right: Float, val bottom: Float)
 
-internal class Layout(private val pages: List<Size>, val options: Options) {
+internal class Layout(private val pages: List<PageGeometry>, val options: Options) {
     private val front = options.frontCount
     private val back = options.backCount
     private val group = front + back
@@ -74,7 +96,7 @@ internal class Layout(private val pages: List<Size>, val options: Options) {
              mediaMargins: ((Boolean) -> Margins?)? = null): Side {
         val first = if (options.usesDuplex) side and 1.inv() else side
         val end = min(sideCount, first + if (options.usesDuplex) 2 else 1)
-        val firstPage = indexes(first).firstOrNull { it >= 0 }?.let(pages::get)
+        val firstPage = indexes(first).firstOrNull { it >= 0 }?.let { pages[it].size }
         val fixed = forcedLandscape ?: when {
             options.mode == Mode.BOOKLET -> true
             options.mode == Mode.BYPASS -> firstPage?.let { it.w > it.h } ?: false
@@ -84,39 +106,63 @@ internal class Layout(private val pages: List<Size>, val options: Options) {
             else -> null
         }
 
-        var bestScore = -1.0
+        var best = FitScore()
         var bestSide: Side? = null
         for (landscape in listOfNotNull(fixed).ifEmpty { listOf(false, true) }) {
             val size = fixedSize ?: if (landscape) Size(paper.height, paper.width) else Size(paper.width, paper.height)
-            var sheetScore = 0.0
+            val printableMargins = mediaMargins?.invoke(landscape) ?: margins
+            var sheetScore = FitScore(0.0, 0)
             var selected: Side? = null
             for (current in first until end) {
-                val candidates = grids(current, landscape, fixed == null || forcedLandscape != null)
-                val candidate = candidates.map { grid ->
-                    val slots = slots(current, size, mediaMargins?.invoke(landscape) ?: margins, grid)
-                    val score = slots.sumOf {
-                        if (it.index < 0) 0.0 else fit(pages[it.index], it.box).let { rect ->
-                            rect.w.toDouble() * rect.h
+                var sideScore = FitScore()
+                for (grid in grids(current, landscape)) {
+                    val slots = slots(current, size, printableMargins, grid)
+                    var occupied = 0.0
+                    var turns = 0
+                    val fittedSlots = slots.map { slot ->
+                        if (slot.index < 0) return@map slot
+                        val page = pages[slot.index]
+                        var area = page.content(slot.box, options).area
+                        var fitted = slot
+                        if (grid.capacity > 1 && options.mode != Mode.BOOKLET && page.canAutoRotate) {
+                            val turnedArea = page.content(slot.box, options, autoTurn = 1).area
+                            if (turnedArea > area + .01) {
+                                area = turnedArea
+                                fitted = slot.copy(autoTurn = 1)
+                                turns++
+                            }
                         }
+                        occupied += area
+                        fitted
                     }
-                    Side(size, slots, grid) to score
-                }.reduce { best, next -> if (next.second > best.second + .01) next else best }
-                sheetScore += candidate.second
-                if (current == side) selected = candidate.first
+                    val score = FitScore(occupied, turns)
+                    if (score.beats(sideScore)) {
+                        sideScore = score
+                        if (current == side) selected = Side(size, fittedSlots, grid)
+                    }
+                }
+                sheetScore = FitScore(sheetScore.area + sideScore.area, sheetScore.turns + sideScore.turns)
             }
-            if (sheetScore > bestScore + .01) {
-                bestScore = sheetScore
+            if (sheetScore.beats(best)) {
+                best = sheetScore
                 bestSide = selected
             }
         }
         return checkNotNull(bestSide)
     }
 
-    private fun grids(side: Int, landscape: Boolean, flexible: Boolean): List<Grid> {
+    private data class FitScore(val area: Double = -1.0, val turns: Int = 0) {
+        fun beats(other: FitScore): Boolean =
+            area > other.area + .01 || (kotlin.math.abs(area - other.area) <= .01 && turns < other.turns)
+    }
+
+    private val Box.area get() = w.toDouble() * h
+
+    private fun grids(side: Int, landscape: Boolean): List<Grid> {
         val paired = if (landscape) Grid(2, 1) else Grid(1, 2)
         val alternate = if (landscape) Grid(1, 2) else Grid(2, 1)
         val eight = if (landscape) Grid(4, 2) else Grid(2, 4)
-        val candidates = when (options.mode) {
+        return when (options.mode) {
             Mode.ACROSS -> listOf(Grid(2, 1))
             Mode.STACKED -> listOf(Grid(1, 2))
             Mode.CUSTOM -> listOf(if (options.usesDuplex && side % 2 == 1) options.back else options.front)
@@ -128,7 +174,6 @@ internal class Layout(private val pages: List<Size>, val options: Options) {
                 if ((if (side % 2 == 0) front else back) == 2) listOf(paired, alternate) else listOf(Grid(1, 1))
             else -> listOf(Grid(1, 1))
         }
-        return if (flexible) candidates else candidates.take(1)
     }
 
     private fun slots(side: Int, size: Size, margins: Margins, grid: Grid): List<Slot> {

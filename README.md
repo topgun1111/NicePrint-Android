@@ -10,6 +10,10 @@ Use JDK 17 and the Android SDK with platform 35. Run `./gradlew testDebugUnitTes
 
 The first copy uses Kotlin and Android Views with a custom paper canvas. This keeps the classic controls and print workspace lightweight. Try PDF and image import, 2-up or custom duplex, long-press on a page, and **Save as PDF**. Recent Prints is in the main menu. The copies setting applies to PDF export and native print jobs.
 
+### Fitting photos on a sheet
+
+With **2 up** and **Orientation → Auto**, NicePrint checks both paper orientations and both arrangements. It chooses the fit with the greatest image coverage, keeps the whole photo visible, and favors upright photos when the fit is equal. Use **2 across** or **2 stacked** to pin the arrangement. Multi-up layouts can turn a photo by 90° when it gains space. A manual photo rotation takes precedence.
+
 ### Printing and snapshots
 
 - Tap **Print** for the PCShare-style unified destination picker. Windows printers are grouped by PC with individual buttons, direct Wi-Fi printers have their own group, and PCShare phone printers use `/p/wifiprinters` and `/p/ipp`. Discovery runs while the dialog is open, remembers PC Print hosts, and searches only the connected LAN plus known or advertised Tailscale addresses. Manual IP entry remains available. The native NicePrint layout and confirmation are retained. **Find Wi-Fi printers** uses DNS-SD and falls back to IPP probing on the connected private Wi-Fi or Ethernet subnet. A local IPv4 address or an IPP/IPPS URL also works. Direct printing uses PDF or PWG Raster. JPEG-only printers support one-sided output. Direct printer capabilities determine available paper, trays, margins, and duplex.
