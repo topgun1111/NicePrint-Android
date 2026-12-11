@@ -1572,7 +1572,7 @@ class MainActivity : Activity() {
                     history.migrate()
                 }) { moved ->
                     SnapshotProvider.invalidate(this)
-                    showStatus("Documents/NicePrint · " + moved + " existing snapshots moved")
+                    showStatus(history.location() + " · " + moved + " existing snapshots moved")
                     recent()
                 }
             }

@@ -64,8 +64,16 @@ internal class SnapshotStorage(context: Context) {
             "Could not create Documents/NicePrint"
         }
         require(Docs.getDocumentId(created) == "primary:Documents/NicePrint") { "Unexpected snapshot folder" }
-        return created
+        return Docs.buildDocumentUriUsingTree(tree, Docs.getDocumentId(created))
     }
+
+    private fun printDate(name: String, fallback: Long): Long = runCatching {
+        val match = Regex("""^Print-(\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2})-""").find(name)
+            ?: return@runCatching fallback
+        java.text.SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", java.util.Locale.ROOT).apply {
+            isLenient = false
+        }.parse(match.groupValues[1])?.time ?: fallback
+    }.getOrDefault(fallback)
 
     private fun sharedEntries(dir: Uri): List<Entry> {
         val children = Docs.buildChildDocumentsUriUsingTree(dir, Docs.getDocumentId(dir))
@@ -75,7 +83,7 @@ internal class SnapshotStorage(context: Context) {
                 while (c.moveToNext()) {
                     val name = c.getString(1) ?: continue
                     if (!name.endsWith(".niceprint", true) || c.getString(4) == Doc.MIME_TYPE_DIR) continue
-                    add(Entry(name, c.getLong(2), c.getLong(3),
+                    add(Entry(name, printDate(name, c.getLong(2)), c.getLong(3),
                         uri = Docs.buildDocumentUriUsingTree(dir, c.getString(0))))
                 }
             }
@@ -84,7 +92,7 @@ internal class SnapshotStorage(context: Context) {
 
     private fun localEntries(): List<Entry> = pending.listFiles { f ->
         f.isFile && f.extension == "niceprint"
-    }.orEmpty().map { Entry(it.name, it.lastModified(), it.length(), privateFile = it) }
+    }.orEmpty().map { Entry(it.name, printDate(it.name, it.lastModified()), it.length(), privateFile = it) }
 
     fun entries(): List<Entry> = synchronized(lock) {
         val shared = if (hasAccess) runCatching { sharedEntries(directory(checkNotNull(tree))) }
@@ -95,9 +103,17 @@ internal class SnapshotStorage(context: Context) {
     fun entry(id: String): Entry = entries().firstOrNull { it.id == id }
         ?: throw FileNotFoundException(id)
 
-    fun location(): String = if (hasAccess && runCatching { synchronized(lock) {
+    fun location(): String = synchronized(lock) {
+        val count = localEntries().size
+        val available = hasAccess && runCatching {
             sharedEntries(directory(checkNotNull(tree)))
-        } }.isSuccess) "Documents/NicePrint" else "Private fallback · grant Documents access"
+        }.isSuccess
+        when {
+            available && count == 0 -> "Documents/NicePrint"
+            available -> "Documents/NicePrint · " + count + " private copies awaiting migration"
+            else -> "Private fallback · grant Documents access"
+        }
+    }
 
     fun input(entry: Entry): InputStream = entry.privateFile?.inputStream()
         ?: checkNotNull(resolver.openInputStream(checkNotNull(entry.uri)))
@@ -138,9 +154,10 @@ internal class SnapshotStorage(context: Context) {
                 // Never overwrite a different snapshot with the same name.
                 continue
             }
-            val uri = checkNotNull(Docs.createDocument(resolver, dir, SNAPSHOT_MIME_TYPE, entry.name)) {
+            val created = checkNotNull(Docs.createDocument(resolver, dir, SNAPSHOT_MIME_TYPE, entry.name)) {
                 "Could not create snapshot in Documents/NicePrint"
             }
+            val uri = Docs.buildDocumentUriUsingTree(dir, Docs.getDocumentId(created))
             try {
                 file.inputStream().use { source ->
                     checkNotNull(resolver.openOutputStream(uri, "w")).buffered().use { source.copyTo(it) }

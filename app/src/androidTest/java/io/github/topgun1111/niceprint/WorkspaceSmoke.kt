@@ -91,7 +91,7 @@ class WorkspaceSmoke : Instrumentation() {
                 val storage = SnapshotStorage(context)
                 val stored = storage.entries().first { it.name == snapshot.name }
                 check(stored.privateFile == snapshot)
-                check(storage.input(stored).use(SnapshotStorage::digest).contentEquals(snapshot.inputStream().use(SnapshotStorage::digest)))
+                check(storage.input(stored).use { SnapshotStorage.digest(it) }.contentEquals(snapshot.inputStream().use { SnapshotStorage.digest(it) }))
                 check(storage.withFile(stored) { it == snapshot })
                 check(storage.migrate() == 0 && snapshot.isFile) // no user folder grant on the emulator
                 val info = Snapshots.info(snapshot)
