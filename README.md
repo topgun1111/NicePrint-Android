@@ -25,7 +25,7 @@ The PC bridge follows the print protocol in [PCShare](https://github.com/topgun1
 
 ### Release maintenance
 
-The manual **Release Android APK** workflow signs the stable package and publishes an APK and its SHA-256 checksum in GitHub Releases. It checks the permanent signer against the prior stable release. Stable APKs install separately from the original debug package. The update button checks the release, APK checksum, version, app ID, and signing certificate before invoking Android’s installer.
+The **Release Android APK** workflow automatically publishes a signed stable APK and its SHA-256 checksum after a successful Android CI run for a push to main. It increments the latest stable version (for example 0.3.3 → 0.3.4), skips already released or superseded commits, and builds the exact tested commit. Manual dispatch remains available with an optional version override; leave the version blank to increment automatically. It checks the permanent signer against the prior stable release. Stable APKs install separately from the original debug package. The update button checks the release, APK checksum, version, app ID, and signing certificate before invoking Android’s installer.
 
 For initial signing only, put a short-lived fine-grained GitHub token scoped to this repository with **Secrets: Read and write** in the repository secret `NICEPRINT_PROVISION_TOKEN`. Run the release workflow from `main` with provisioning enabled. The workflow generates the key in GitHub Actions, stores `NICEPRINT_SIGNING_BUNDLE`, and removes the one-time secret. Later releases use the stored bundle with provisioning disabled. Keep the bundle for the life of this application ID.
 

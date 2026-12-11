@@ -1,11 +1,15 @@
 name: Release Android APK
 
 on:
+  workflow_run:
+    workflows: ['Android CI']
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version, for example 0.2.0'
-        required: true
+        description: 'Optional release version; leave empty to increment automatically'
+        required: false
         type: string
       provision_signing:
         description: 'Create the permanent key using the one-time provisioning secret'
@@ -22,63 +26,112 @@ concurrency:
 
 jobs:
   build:
-    if: github.ref == 'refs/heads/main'
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: write
     steps:
+      - name: Select release commit and version
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
+          RELEASE_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+          AUTO_RELEASE: ${{ github.event_name == 'workflow_run' }}
+        run: |
+          set -euo pipefail
+          if [[ "$AUTO_RELEASE" == true && "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')" != "$RELEASE_SHA" ]]; then
+            echo "A newer main commit exists; skip this superseded release."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '.[] | select(.draft == false and .prerelease == false) | [.tag_name,.target_commitish] | @tsv' > "$RUNNER_TEMP/released-tags"
+          python3 - <<'PY'
+          import os, pathlib, re
+          def parse(value):
+              if not re.fullmatch(r'(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})', value):
+                  raise SystemExit("Use a major.minor.patch version, or leave the input empty.")
+              return tuple(map(int, value.split(".")))
+          rows = [line.split("\t", 1) for line in (pathlib.Path(os.environ["RUNNER_TEMP"]) / "released-tags").read_text().splitlines() if "\t" in line]
+          versions = [(parse(tag[1:]), target) for tag, target in rows if re.fullmatch(r"v(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})", tag)]
+          newest = max((version for version, _ in versions), default=(0, 0, 0))
+          supplied = os.environ.get("INPUT_VERSION", "").strip()
+          auto = os.environ["AUTO_RELEASE"] == "true"
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              if (auto or not supplied) and any(target == os.environ["RELEASE_SHA"] for _, target in versions):
+                  print("Commit already has a stable release; nothing to publish.")
+                  print("publish=false", file=out)
+              else:
+                  if supplied:
+                      major, minor, patch = parse(supplied)
+                  else:
+                      major, minor, patch = newest
+                      patch += 1
+                      if patch > 999:
+                          patch = 0
+                          minor += 1
+                      if minor > 999:
+                          minor = 0
+                          major += 1
+                  version = (major, minor, patch)
+                  code = major * 1000000 + minor * 1000 + patch
+                  if version <= newest or not 1 <= code <= 2100000000:
+                      raise SystemExit("The release must have a newer valid Android version code.")
+                  print("publish=true", file=out)
+                  print(f"sha={os.environ['RELEASE_SHA']}", file=out)
+                  print(f"version={major}.{minor}.{patch}", file=out)
+                  with open(os.environ["GITHUB_ENV"], "a") as env:
+                      print(f"NICEPRINT_VERSION_NAME={major}.{minor}.{patch}", file=env)
+                      print(f"NICEPRINT_VERSION_CODE={code}", file=env)
+          PY
       - uses: actions/checkout@v6
+        if: steps.version.outputs.publish == 'true'
         with:
+          ref: ${{ steps.version.outputs.sha }}
           persist-credentials: false
       - uses: actions/setup-java@v5
+        if: steps.version.outputs.publish == 'true'
         with:
           distribution: temurin
           java-version: '17'
       - uses: gradle/actions/setup-gradle@v5
+        if: steps.version.outputs.publish == 'true'
       - uses: android-actions/setup-android@v4
+        if: steps.version.outputs.publish == 'true'
         with:
           cmdline-tools-version: 11076708
           packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
-      - name: Validate release version
-        env:
-          INPUT_VERSION: ${{ inputs.version }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          python3 - <<'PY' >> "$GITHUB_ENV"
-          import os, re
-          version = os.environ["INPUT_VERSION"]
-          if not re.fullmatch(r'(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})', version):
-              raise SystemExit("Use a major.minor.patch version.")
-          major, minor, patch = map(int, version.split("."))
-          code = major * 1000000 + minor * 1000 + patch
-          if not 1 <= code <= 2100000000:
-              raise SystemExit("The Android version code is out of range.")
-          print(f"NICEPRINT_VERSION_NAME={version}\nNICEPRINT_VERSION_CODE={code}")
-          PY
-          gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' > "$RUNNER_TEMP/released-tags"
-          python3 - <<'PY'
-          import os, pathlib, re
-          new = tuple(map(int, os.environ["INPUT_VERSION"].split(".")))
-          for tag in (pathlib.Path(os.environ["RUNNER_TEMP"]) / "released-tags").read_text().splitlines():
-              if re.fullmatch(r"v\d+\.\d+\.\d+", tag) and tuple(map(int, tag[1:].split("."))) >= new:
-                  raise SystemExit("This version must be newer than all existing stable releases.")
-          PY
       - name: Verify and build
+        if: steps.version.outputs.publish == 'true'
         run: ./gradlew testDebugUnitTest lintRelease assembleRelease
       - name: Prepare permanent signing material
+        if: steps.version.outputs.publish == 'true'
         env:
           NICEPRINT_SIGNING_BUNDLE: ${{ secrets.NICEPRINT_SIGNING_BUNDLE }}
           NICEPRINT_PROVISION_TOKEN: ${{ secrets.NICEPRINT_PROVISION_TOKEN }}
           NICEPRINT_PROVISION_SIGNING: ${{ inputs.provision_signing }}
         run: bash scripts/android-signing.sh prepare
       - name: Sign and verify APK
+        if: steps.version.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           bash scripts/android-signing.sh sign
       - name: Publish signed release
+        if: steps.version.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v$NICEPRINT_VERSION_NAME" release/NicePrint-Android.apk release/SHA256SUMS.txt             --target "$GITHUB_SHA" --title "NicePrint Android $NICEPRINT_VERSION_NAME" --generate-notes --latest
+          if [[ "${{ github.event_name }}" == workflow_run && "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')" != "${{ steps.version.outputs.sha }}" ]]; then
+            echo "A newer main commit exists; skip publishing this superseded APK."
+            exit 0
+          fi
+          gh release create "v$NICEPRINT_VERSION_NAME" release/NicePrint-Android.apk release/SHA256SUMS.txt \
+            --target "${{ steps.version.outputs.sha }}" --title "NicePrint Android $NICEPRINT_VERSION_NAME" --generate-notes --latest
