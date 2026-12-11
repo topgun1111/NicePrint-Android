@@ -19,9 +19,10 @@ import java.util.concurrent.Future
 /** Full-screen, recycled gallery. Original snapshots are never automatically removed. */
 internal class SnapshotGallery(
     private val activity: Activity,
-    private val folder: File,
-    private val onOpen: (File) -> Unit,
-    private val onExport: (File) -> Unit,
+    private val storage: SnapshotStorage,
+    private val onOpen: (SnapshotStorage.Entry) -> Unit,
+    private val onExport: (SnapshotStorage.Entry) -> Unit,
+    private val onChooseFolder: () -> Unit,
     private val onClosed: () -> Unit
 ) {
     private val dialog = Dialog(activity, android.R.style.Theme_Material_Light_NoActionBar)
@@ -30,8 +31,8 @@ internal class SnapshotGallery(
     private val cache = object : LruCache<String, Bitmap>(24 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap) = value.allocationByteCount
     }
-    private var entries = emptyList<File>()
-    private var detail: File? = null
+    private var entries = emptyList<SnapshotStorage.Entry>()
+    private var detail: SnapshotStorage.Entry? = null
     private var generation = 0
     private var detailTask: Future<*>? = null
     private var closed = false
@@ -46,9 +47,9 @@ internal class SnapshotGallery(
     private fun button(value: String, action: () -> Unit) = Button(activity).apply {
         text = value; isAllCaps = false; setOnClickListener { action() }
     }
-    private fun date(file: File): String = java.text.DateFormat.getDateTimeInstance(
-        java.text.DateFormat.MEDIUM, java.text.DateFormat.SHORT).format(java.util.Date(file.lastModified()))
-    private fun key(file: File) = file.absolutePath + ":" + file.lastModified() + ":" + file.length()
+    private fun date(file: SnapshotStorage.Entry): String = java.text.DateFormat.getDateTimeInstance(
+        java.text.DateFormat.MEDIUM, java.text.DateFormat.SHORT).format(java.util.Date(file.modified))
+    private fun key(file: SnapshotStorage.Entry) = file.id + ":" + file.modified + ":" + file.size
 
     fun show() {
         dialog.setOnDismissListener {
@@ -74,13 +75,14 @@ internal class SnapshotGallery(
     private fun showGrid() {
         detail = null; generation++
         detailTask?.cancel(true); detailTask = null
-        entries = folder.listFiles { f -> f.isFile && f.extension == "niceprint" }.orEmpty()
-            .sortedByDescending(File::lastModified)
+        entries = storage.entries()
         val root = column().apply { setBackgroundColor(Color.rgb(246, 246, 246)) }
         val title = LinearLayout(activity).apply { gravity = Gravity.CENTER_VERTICAL }
         title.addView(button("‹ Editor") { dismiss() })
         title.addView(label("Snapshot manager", 20f), LinearLayout.LayoutParams(0, -2, 1f))
+        title.addView(button("Folder") { dismiss(); onChooseFolder() })
         root.addView(title)
+        root.addView(label(storage.location(), 12f).apply { setPadding(dp(12), dp(4), dp(12), 0) })
         root.addView(label(entries.size.toString() + " saved print jobs · newest first", 13f).apply {
             setPadding(dp(12), dp(5), dp(12), dp(8))
         })
@@ -145,7 +147,7 @@ internal class SnapshotGallery(
             if (cache.get(id) == null && !closed) {
                 cell.task = worker.submit {
                     if (Thread.currentThread().isInterrupted) return@submit
-                    val bitmap = runCatching { Snapshots.galleryPreview(file, activity.cacheDir, edge = 720) }.getOrNull()
+                    val bitmap = runCatching { storage.withFile(file) { Snapshots.galleryPreview(it, activity.cacheDir, edge = 720) } }.getOrNull()
                     activity.runOnUiThread {
                         if (closed || generation != token || cell.key != id) {
                             bitmap?.recycle()
@@ -161,7 +163,7 @@ internal class SnapshotGallery(
         }
     }
 
-    private fun showDetail(file: File) {
+    private fun showDetail(file: SnapshotStorage.Entry) {
         detail = file
         generation++
         val token = generation
@@ -195,7 +197,7 @@ internal class SnapshotGallery(
             paper.setZoom(1f)
             description.text = "Loading HD preview…"
             detailTask = detailWorker.submit {
-                val result = runCatching { Snapshots.galleryPreview(file, activity.cacheDir, side, 1800) }
+                val result = runCatching { storage.withFile(file) { Snapshots.galleryPreview(it, activity.cacheDir, side, 1800) } }
                 activity.runOnUiThread {
                     if (closed || generation != token || request != number) {
                         result.getOrNull()?.recycle()
@@ -223,7 +225,7 @@ internal class SnapshotGallery(
             AlertDialog.Builder(activity).setTitle("Delete this saved print job?")
                 .setMessage("This removes only the selected snapshot, not your original images.")
                 .setNegativeButton("Cancel", null).setPositiveButton("Delete") { _, _ ->
-                    if (file.delete()) {
+                    if (runCatching { storage.delete(file) }.getOrDefault(false)) {
                         cache.remove(key(file)); SnapshotProvider.invalidate(activity); showGrid()
                     } else Toast.makeText(activity, "Could not delete snapshot", Toast.LENGTH_SHORT).show()
                 }.show()
@@ -231,7 +233,7 @@ internal class SnapshotGallery(
         root.addView(actions)
         dialog.setContentView(root)
         detailTask = detailWorker.submit {
-            val info = runCatching { Snapshots.info(file) }
+            val info = runCatching { storage.withFile(file, Snapshots::info) }
             activity.runOnUiThread {
                 if (!closed && generation == token) info.fold({
                     total = it.sides

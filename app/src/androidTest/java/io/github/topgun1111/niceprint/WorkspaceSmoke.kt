@@ -88,6 +88,12 @@ class WorkspaceSmoke : Instrumentation() {
                     val thumbnail = it.entries().nextElement()
                     check(thumbnail.name == "thumbnail.bmp" && thumbnail.method == java.util.zip.ZipEntry.STORED)
                 }
+                val storage = SnapshotStorage(context)
+                val stored = storage.entries().first { it.name == snapshot.name }
+                check(stored.privateFile == snapshot)
+                check(storage.input(stored).use(SnapshotStorage::digest).contentEquals(snapshot.inputStream().use(SnapshotStorage::digest)))
+                check(storage.withFile(stored) { it == snapshot })
+                check(storage.migrate() == 0 && snapshot.isFile) // no user folder grant on the emulator
                 val info = Snapshots.info(snapshot)
                 check(info.pages == job.pages.size && info.sides == job.layout.sideCount)
                 val hd = Snapshots.galleryPreview(snapshot, root)

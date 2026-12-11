@@ -42,7 +42,7 @@ class MainActivity : Activity() {
     private val captureReceiver = object : android.content.BroadcastReceiver() {
         override fun onReceive(context: android.content.Context?, intent: Intent?) = checkCapture()
     }
-    private val history by lazy { File(filesDir, "snapshots").apply { mkdirs() } }
+    private val history by lazy { SnapshotStorage(this) }
     private val prefs by lazy { getSharedPreferences("layout", MODE_PRIVATE) }
     private val pcDiscovery by lazy { PcPrinterDiscovery(applicationContext) }
     private lateinit var paper: PaperView
@@ -72,7 +72,7 @@ class MainActivity : Activity() {
     private var waitingExport: (() -> Unit)? = null
     private var sideToExport = 0
     private var exportJob: Job? = null
-    private var snapshotToExport: File? = null
+    private var snapshotToExport: SnapshotStorage.Entry? = null
     private var pendingImports = ArrayDeque<Uri>()
     private var wide = false
     private var printer: IppClient? = null
@@ -128,6 +128,14 @@ class MainActivity : Activity() {
                 android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, ::closeEditor)
         }
         if (state == null) receive(intent)
+        if (state == null && intent.action == Intent.ACTION_MAIN && !history.hasAccess && !prefs.getBoolean("snapshotFolderPrompted", false)) {
+            paper.post {
+                if (!isFinishing && !editorClosing) {
+                    prefs.edit().putBoolean("snapshotFolderPrompted", true).apply()
+                    offerSnapshotFolder()
+                }
+            }
+        }
     }
 
     @Deprecated("For devices before predictive back")
@@ -581,7 +589,7 @@ class MainActivity : Activity() {
         "Enable NicePrint printer…" to { captureSettings() },
         "Printers…" to { printerMenu() }, "Print queue" to { printQueue() },
         "Check for updates…" to { checkUpdates() },
-        "Snapshot manager" to { recent() }, "Save editable snapshot" to { manualSnapshot() },
+        "Snapshot manager" to { recent() }, "Snapshot storage folder…" to { chooseSnapshotFolder() }, "Save editable snapshot" to { manualSnapshot() },
         "Fill selected page" to { fillPage(selected) },
         "Fill this side" to { fillSide() },
         "Reset selected page size" to { edit(selected) { it.copy(placement = null, fillRestore = null) } },
@@ -1026,13 +1034,30 @@ class MainActivity : Activity() {
         showStatus("Editable snapshot opened")
     }
 
+    private fun offerSnapshotFolder() {
+        AlertDialog.Builder(this).setTitle("Save snapshots in Documents/NicePrint")
+            .setMessage("Choose the internal storage Documents folder (or its NicePrint subfolder) once. Existing snapshots will be moved after their copies are verified. Until access is granted, snapshots remain safely stored inside NicePrint.")
+            .setNegativeButton("Later", null).setPositiveButton("Choose folder") { _, _ -> chooseSnapshotFolder() }.show()
+    }
+
+    private fun chooseSnapshotFolder() {
+        if (busy) return showStatus("Wait for the current operation")
+        startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or Intent.FLAG_GRANT_PREFIX_URI_PERMISSION)
+            putExtra(android.provider.DocumentsContract.EXTRA_INITIAL_URI,
+                Uri.parse("content://com.android.externalstorage.documents/document/primary%3ADocuments"))
+        }, SNAPSHOT_FOLDER)
+    }
+
     private fun recent() {
         if (busy) return showStatus("Wait for the current operation")
         if (snapshotGallery != null) return
         snapshotGallery = SnapshotGallery(this, history,
-            onOpen = { file ->
-                confirmReplace { work("Opening snapshot…", { Snapshots.load(file, workspace) }, ::applySnapshot) }
+            onOpen = { entry ->
+                confirmReplace { work("Opening snapshot…", { history.withFile(entry) { Snapshots.load(it, workspace) } }, ::applySnapshot) }
             },
+            onChooseFolder = { chooseSnapshotFolder() },
             onExport = { file ->
                 snapshotToExport = file
                 makeFile(SNAPSHOT_MIME_TYPE, file.name, EXPORT_SNAPSHOT)
@@ -1043,13 +1068,16 @@ class MainActivity : Activity() {
 
     private fun saveSnapshot(request: Job, firstSide: Side = request.layout.plan(0),
                              destination: String? = null, paperSource: String? = null,
-                             plan: (Int) -> Side = { request.layout.plan(it) }): File =
-        Snapshots.save(request, history, firstSide, destination, paperSource, plan).also { SnapshotProvider.invalidate(this) }
+                             plan: (Int) -> Side = { request.layout.plan(it) }) {
+        Snapshots.save(request, history.pending, firstSide, destination, paperSource, plan)
+        try { history.migrate() } catch (_: Exception) { /* Verified private copy remains available. */ }
+        SnapshotProvider.invalidate(this)
+    }
 
     private fun manualSnapshot() {
         if (pages.isEmpty()) return showStatus("Add files to save a snapshot")
         val request = job
-        work("Saving editable snapshot…", { saveSnapshot(request) }) { showStatus("Snapshot saved in Recent Prints") }
+        work("Saving editable snapshot…", { saveSnapshot(request) }) { showStatus("Snapshot saved · " + history.location()) }
     }
 
     private fun print() {
@@ -1538,6 +1566,16 @@ class MainActivity : Activity() {
         if (result != RESULT_OK) return
         val uri = data?.data
         when (request) {
+            SNAPSHOT_FOLDER -> if (uri != null) afterPicker {
+                work("Moving snapshots to Documents/NicePrint…", {
+                    history.configure(uri, data?.flags ?: 0)
+                    history.migrate()
+                }) { moved ->
+                    SnapshotProvider.invalidate(this)
+                    showStatus("Documents/NicePrint · " + moved + " existing snapshots moved")
+                    recent()
+                }
+            }
             OPEN_FILES -> enqueue(clipUris(data?.clipData).ifEmpty { listOfNotNull(uri) })
             OPEN_SNAPSHOT -> uri?.let(::openSnapshot)
             EXPORT_PDF, EXPORT_PNG -> {
@@ -1574,7 +1612,7 @@ class MainActivity : Activity() {
                 if (uri != null) afterPicker {
                     work("Exporting snapshot…", {
                         checkNotNull(contentResolver.openOutputStream(uri, "wt")).use { output ->
-                            file.inputStream().use { it.copyTo(output) }
+                            history.input(file).use { it.copyTo(output) }
                         }
                     }) { showStatus("Snapshot exported") }
                 }
@@ -1673,6 +1711,7 @@ class MainActivity : Activity() {
         private const val EXPORT_PDF = 3
         private const val EXPORT_PNG = 4
         private const val EXPORT_SNAPSHOT = 5
+        private const val SNAPSHOT_FOLDER = 6
         private const val INSTALL_PERMISSION = 91
     }
 }
