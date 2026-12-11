@@ -118,27 +118,43 @@ class LayoutTest {
         assertNull(partial.neighbor(1, 0, 1))
     }
 
-    @Test fun verticalArrowsMoveWithinHorizontalPairWhenThereIsSpace() {
-        val options = Options(mode = Mode.ACROSS, orientation = Orientation.PORTRAIT)
-        val page = PageGeometry(Size(600, 600), photo = true)
-        val side = Layout(listOf(page, page), options).plan(0)
-        val slot = side.slots.first()
-        assertNull(side.neighbor(0, 0, -1))
-        assertNull(side.neighbor(0, 0, 1))
-        val original = page.content(slot.box, options, slot.autoTurn)
-        val up = checkNotNull(page.nudgedPlacement(slot.box, options, slot.autoTurn, 0, -1))
-        val down = checkNotNull(page.nudgedPlacement(slot.box, options, slot.autoTurn, 0, 1))
-        assertTrue(up.y < down.y)
-        val shifted = page.copy(placement = up, rotationLocked = true).content(slot.box, options)
-        assertTrue(shifted.y < original.y)
-        assertEquals(original.h, shifted.h, .01f)
-        assertEquals(original.w, shifted.w, .01f)
-        val filled = page.copy(placement = Box(0f, 0f, 1f, 1f), rotationLocked = true)
-        assertEquals(slot.box, filled.content(slot.box, options))
-        assertNull(filled.nudgedPlacement(slot.box, options, 0, 0, 1))
+    @Test fun twoUpArrowsSwapMatchingColumnsBetweenPrintedSides() {
+        val options = Options(mode = Mode.TWO, orientation = Orientation.LANDSCAPE)
+        val layout = Layout(List(4) { PageGeometry(portrait, photo = true) }, options)
+        assertEquals(Grid(2, 1), layout.plan(0).grid)
+        assertEquals(Grid(2, 1), layout.plan(1).grid)
+        assertEquals(2, layout.swapTarget(0, 0, 1))
+        assertEquals(0, layout.swapTarget(2, 0, -1))
+        assertEquals(3, layout.swapTarget(1, 0, 1))
+        assertEquals(1, layout.swapTarget(3, 0, -1))
+        assertEquals(1, layout.swapTarget(0, 1, 0))
+        assertNull(layout.swapTarget(0, 0, -1))
+        assertNull(layout.swapTarget(2, 0, 1))
+        assertNull(layout.swapTarget(1, 1, 0))
+        assertNull(layout.swapTarget(0, 0, 1, acrossSides = false))
+        val partial = Layout(List(3) { PageGeometry(portrait, photo = true) }, options)
+        assertEquals(2, partial.swapTarget(0, 0, 1))
+        assertNull(partial.swapTarget(1, 0, 1))
     }
 
-    @Test fun stretchAndNudgeDoNotChangeAutomaticSheetArrangement() {
+    @Test fun fourUpKeepsVerticalNeighborsBeforeCrossingToNextSide() {
+        val options = Options(mode = Mode.CUSTOM, orientation = Orientation.PORTRAIT, front = Grid(2, 2))
+        val layout = Layout(List(8) { PageGeometry(portrait) }, options)
+        assertEquals(2, layout.swapTarget(0, 0, 1))
+        assertEquals(4, layout.swapTarget(2, 0, 1))
+        assertEquals(2, layout.swapTarget(4, 0, -1))
+        assertEquals(5, layout.swapTarget(3, 0, 1))
+    }
+
+    @Test fun stretchFillsPrintableSlot() {
+        val options = Options(mode = Mode.ACROSS, orientation = Orientation.PORTRAIT)
+        val page = PageGeometry(Size(600, 600), photo = true)
+        val slot = Layout(listOf(page, page), options).plan(0).slots.first()
+        val filled = page.copy(placement = Box(0f, 0f, 1f, 1f), rotationLocked = true)
+        assertEquals(slot.box, filled.content(slot.box, options))
+    }
+
+    @Test fun stretchDoesNotChangeAutomaticSheetArrangement() {
         val page = PageGeometry(Size(900, 600), photo = true)
         val other = PageGeometry(Size(600, 900), photo = true)
         val settings = Options(mode = Mode.TWO_PLUS_ONE)

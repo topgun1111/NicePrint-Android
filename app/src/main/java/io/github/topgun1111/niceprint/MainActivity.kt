@@ -696,11 +696,10 @@ class MainActivity : Activity() {
             button.isEnabled = visible.isNotEmpty()
             button.alpha = if (button.isEnabled) 1f else .35f
         }
-        // Do not disable arrows simply because the adjacent cell is missing:
-        // arrows also move the image within its current printable slot.
         val editable = target != null && options.mode != Mode.BYPASS
-        for (button in moveButtons.values) {
-            button.isEnabled = editable
+        for ((direction, button) in moveButtons) {
+            button.isEnabled = editable && target != null &&
+                job.layout.swapTarget(target, direction.first, direction.second, planner = ::editorSide) != null
             button.alpha = if (button.isEnabled) 1f else .35f
         }
         stretchButton.isEnabled = editable
@@ -715,34 +714,26 @@ class MainActivity : Activity() {
             showStatus("Tap an image on this side, then use the move arrows.")
             return
         }
-        swapDirection(target, dx, dy)
+        swapDirection(target, dx, dy, acrossSides = true)
     }
 
-    private fun swapDirection(page: Int, dx: Int, dy: Int) {
+    private fun swapDirection(page: Int, dx: Int, dy: Int, acrossSides: Boolean = false) {
         if (busy || page !in pages.indices) return
         if (options.mode == Mode.BYPASS) return
-        val side = editorSide(job.layout.sideOf(page))
-        val target = side.neighbor(page, dx, dy)
+        val target = job.layout.swapTarget(page, dx, dy, acrossSides, ::editorSide)
         val direction = when {
             dx < 0 -> "left"
             dx > 0 -> "right"
             dy < 0 -> "up"
             else -> "down"
         }
-        if (target != null) {
-            swap(page, target)
-            showStatus("Image moved " + direction)
+        if (target == null) {
+            showStatus("No image to swap " + direction + ".")
             return
         }
-        val slot = side.slots.firstOrNull { it.index == page } ?: return
-        val placement = pages[page].geometry.nudgedPlacement(slot.box, options, slot.autoTurn, dx, dy)
-        if (placement == null) {
-            showStatus("No more space " + direction + " in this image slot.")
-            return
-        }
-        selected = page
-        place(page, placement)
-        showStatus("Image moved " + direction + " within its slot")
+        val changedSide = job.layout.sideOf(page) != job.layout.sideOf(target)
+        swap(page, target)
+        showStatus(if (changedSide) "Images swapped between printed sides" else "Image moved " + direction)
     }
 
     private fun swap(a: Int, b: Int) {

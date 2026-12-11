@@ -54,21 +54,7 @@ internal data class PageGeometry(
         return fit(rotated, area, options.enlarge || options.mode == Mode.BYPASS)
     }
 
-    // Move by five percent of the printable slot, preserving size and staying inside it.
-    // Store normalized placement so preview, snapshots and final output agree.
-    fun nudgedPlacement(slot: Box, options: Options, autoTurn: Int, dx: Int, dy: Int): Box? {
-        if (options.mode == Mode.BYPASS || kotlin.math.abs(dx) + kotlin.math.abs(dy) != 1) return null
-        val area = area(slot, options)
-        val current = content(slot, options, autoTurn)
-        val width = (current.w / area.w).coerceIn(0f, 1f)
-        val height = (current.h / area.h).coerceIn(0f, 1f)
-        val x = ((current.x - area.x) / area.w).coerceIn(0f, 1f - width)
-        val y = ((current.y - area.y) / area.h).coerceIn(0f, 1f - height)
-        val nextX = (x + dx * .05f).coerceIn(0f, 1f - width)
-        val nextY = (y + dy * .05f).coerceIn(0f, 1f - height)
-        if (kotlin.math.abs(nextX - x) < .0001f && kotlin.math.abs(nextY - y) < .0001f) return null
-        return Box(nextX, nextY, width, height)
-    }
+
 }
 
 internal data class Slot(val index: Int, val box: Box, val autoTurn: Int = 0)
@@ -120,6 +106,31 @@ internal class Layout(private val pages: List<PageGeometry>, val options: Option
         if (options.mode == Mode.BOOKLET) return min(page, sideCount * 2 - 1 - page)
         if (options.usesDuplex) return page / group * 2 + if (page % group >= front) 1 else 0
         return page / front
+    }
+
+    // A vertical arrow crosses to the adjacent printed side when the selected
+    // image has no vertical neighbor on its current side. Keep the same column.
+    fun swapTarget(page: Int, dx: Int, dy: Int, acrossSides: Boolean = true,
+                   planner: (Int) -> Side = { plan(it) }): Int? {
+        if (page !in pages.indices || kotlin.math.abs(dx) + kotlin.math.abs(dy) != 1) return null
+        val current = sideOf(page)
+        val side = planner(current)
+        side.neighbor(page, dx, dy)?.let { return it }
+        if (!acrossSides || dy == 0 || options.mode == Mode.BOOKLET) return null
+        val next = current + dy
+        if (next !in 0 until sideCount) return null
+        val position = side.slots.indexOfFirst { it.index == page }
+        if (position < 0) return null
+        val destination = planner(next)
+        val sourceColumn = position % side.grid.columns
+        val column = ((sourceColumn + .5) * destination.grid.columns / side.grid.columns)
+            .toInt().coerceIn(0, destination.grid.columns - 1)
+        val rows = if (dy < 0) (destination.grid.rows - 1 downTo 0)
+            else (0 until destination.grid.rows)
+        return rows.firstNotNullOfOrNull { row ->
+            destination.slots.getOrNull(row * destination.grid.columns + column)
+                ?.index?.takeIf { it in pages.indices }
+        }
     }
 
     fun plan(side: Int, paper: Paper = options.paper, margins: Margins = Margins(18f, 18f, 18f, 18f),
