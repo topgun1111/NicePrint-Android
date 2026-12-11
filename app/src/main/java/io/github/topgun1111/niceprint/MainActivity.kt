@@ -51,6 +51,7 @@ class MainActivity : Activity() {
     private lateinit var rotateRight: TextView
     private lateinit var rotationHint: TextView
     private val moveButtons = linkedMapOf<Pair<Int, Int>, TextView>()
+    private lateinit var stretchButton: TextView
     private lateinit var status: TextView
     private lateinit var summary: TextView
     private lateinit var panels: LinearLayout
@@ -286,12 +287,26 @@ class MainActivity : Activity() {
                 setOnClickListener { moveVisiblePage(dx, dy) }
             }
             moveButtons[dx to dy] = button
-            moveBar.addView(button, LinearLayout.LayoutParams(dp(52), dp(44)))
+            moveBar.addView(button, LinearLayout.LayoutParams(0, dp(44), 1f))
         }
         moveButton("←", "Move selected image left", -1, 0)
         moveButton("↑", "Move selected image up", 0, -1)
         moveButton("↓", "Move selected image down", 0, 1)
         moveButton("→", "Move selected image right", 1, 0)
+        stretchButton = label("↔ Fill", 15f).apply {
+            gravity = Gravity.CENTER
+            contentDescription = "Stretch selected image to fill"
+            tooltipText = "Stretch to fill image slot"
+            tag = "Stretch selected image to fill"
+            background = selectable()
+            isFocusable = true
+            setOnClickListener { stretchVisiblePage() }
+            setOnLongClickListener {
+                visibleTarget()?.let { page -> edit(page) { it.copy(placement = null) } }
+                true
+            }
+        }
+        moveBar.addView(stretchButton, LinearLayout.LayoutParams(0, dp(44), 1.6f))
         previewPane = column().apply {
             addView(rotationBar, LinearLayout.LayoutParams(-1, dp(44)))
             addView(paper, LinearLayout.LayoutParams(-1, 0, 1f))
@@ -618,7 +633,7 @@ class MainActivity : Activity() {
         if (job.layout.sideCount == 0 || options.mode == Mode.BYPASS) return
         val slots = editorSide(index).slots.filter { it.index >= 0 }.associateBy { it.index }
         pages = pages.mapIndexed { position, page ->
-            slots[position]?.let { page.copy(turns = (page.turns + it.autoTurn) % 4, placement = full()) } ?: page
+            slots[position]?.let { page.copy(turns = (page.turns + it.autoTurn) % 4, placement = full(), rotationLocked = true) } ?: page
         }
         rebuild()
     }
@@ -627,7 +642,22 @@ class MainActivity : Activity() {
         editorSide(job.layout.sideOf(page)).slots.first { it.index == page }.autoTurn
 
     private fun place(page: Int, box: Box) {
-        edit(page) { it.copy(turns = (it.turns + autoTurn(page)) % 4, placement = box) }
+        if (busy || page !in pages.indices || options.mode == Mode.BYPASS) return
+        edit(page) { it.copy(turns = (it.turns + autoTurn(page)) % 4, placement = box, rotationLocked = true) }
+    }
+
+    private fun visibleTarget(): Int? {
+        if (job.layout.sideCount == 0) return null
+        val visible = job.layout.indexes(index).filter { it in pages.indices }
+        return selected.takeIf { it in visible } ?: visible.singleOrNull()
+    }
+
+    private fun stretchVisiblePage() {
+        if (busy || options.mode == Mode.BYPASS) return
+        val target = visibleTarget() ?: return showStatus("Tap an image to stretch it to fill.")
+        selected = target
+        place(target, full())
+        showStatus("Image stretched to fill its printable slot")
     }
 
     private fun rotateVisiblePage(turn: Int) {
@@ -666,12 +696,15 @@ class MainActivity : Activity() {
             button.isEnabled = visible.isNotEmpty()
             button.alpha = if (button.isEnabled) 1f else .35f
         }
-        val side = if (target != null && visible.size > 1) editorSide(index) else null
-        for ((direction, button) in moveButtons) {
-            button.isEnabled = target != null &&
-                side?.neighbor(target, direction.first, direction.second) != null
+        // Do not disable arrows simply because the adjacent cell is missing:
+        // arrows also move the image within its current printable slot.
+        val editable = target != null && options.mode != Mode.BYPASS
+        for (button in moveButtons.values) {
+            button.isEnabled = editable
             button.alpha = if (button.isEnabled) 1f else .35f
         }
+        stretchButton.isEnabled = editable
+        stretchButton.alpha = if (editable) 1f else .35f
     }
 
     private fun moveVisiblePage(dx: Int, dy: Int) {
@@ -687,17 +720,29 @@ class MainActivity : Activity() {
 
     private fun swapDirection(page: Int, dx: Int, dy: Int) {
         if (busy || page !in pages.indices) return
-        val target = editorSide(job.layout.sideOf(page)).neighbor(page, dx, dy)
+        if (options.mode == Mode.BYPASS) return
+        val side = editorSide(job.layout.sideOf(page))
+        val target = side.neighbor(page, dx, dy)
+        val direction = when {
+            dx < 0 -> "left"
+            dx > 0 -> "right"
+            dy < 0 -> "up"
+            else -> "down"
+        }
         if (target != null) {
             swap(page, target)
-            val direction = when {
-                dx < 0 -> "left"
-                dx > 0 -> "right"
-                dy < 0 -> "up"
-                else -> "down"
-            }
             showStatus("Image moved " + direction)
-        } else showStatus("No image in that direction on this side.")
+            return
+        }
+        val slot = side.slots.firstOrNull { it.index == page } ?: return
+        val placement = pages[page].geometry.nudgedPlacement(slot.box, options, slot.autoTurn, dx, dy)
+        if (placement == null) {
+            showStatus("No more space " + direction + " in this image slot.")
+            return
+        }
+        selected = page
+        place(page, placement)
+        showStatus("Image moved " + direction + " within its slot")
     }
 
     private fun swap(a: Int, b: Int) {

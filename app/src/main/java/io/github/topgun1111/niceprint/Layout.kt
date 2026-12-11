@@ -53,6 +53,22 @@ internal data class PageGeometry(
         val rotated = if ((turns + autoTurn) % 2 == 0) size else Size(size.h, size.w)
         return fit(rotated, area, options.enlarge || options.mode == Mode.BYPASS)
     }
+
+    // Move by five percent of the printable slot, preserving size and staying inside it.
+    // Store normalized placement so preview, snapshots and final output agree.
+    fun nudgedPlacement(slot: Box, options: Options, autoTurn: Int, dx: Int, dy: Int): Box? {
+        if (options.mode == Mode.BYPASS || kotlin.math.abs(dx) + kotlin.math.abs(dy) != 1) return null
+        val area = area(slot, options)
+        val current = content(slot, options, autoTurn)
+        val width = (current.w / area.w).coerceIn(0f, 1f)
+        val height = (current.h / area.h).coerceIn(0f, 1f)
+        val x = ((current.x - area.x) / area.w).coerceIn(0f, 1f - width)
+        val y = ((current.y - area.y) / area.h).coerceIn(0f, 1f - height)
+        val nextX = (x + dx * .05f).coerceIn(0f, 1f - width)
+        val nextY = (y + dy * .05f).coerceIn(0f, 1f - height)
+        if (kotlin.math.abs(nextX - x) < .0001f && kotlin.math.abs(nextY - y) < .0001f) return null
+        return Box(nextX, nextY, width, height)
+    }
 }
 
 internal data class Slot(val index: Int, val box: Box, val autoTurn: Int = 0)
@@ -140,7 +156,7 @@ internal class Layout(private val pages: List<PageGeometry>, val options: Option
                         // Manual rotation is a content edit, not a request to rearrange the sheet.
                         // Score auto-layout using the original photo orientation, but render the
                         // explicitly rotated content and never auto-turn a locked image.
-                        val scoringPage = if (page.rotationLocked)
+                        val scoringPage = if (page.rotationLocked || page.placement != null)
                             page.copy(turns = 0, placement = null, rotationLocked = false) else page
                         var area = if (grid.capacity == 1) fit(page.size, slot.box).area
                             else scoringPage.content(slot.box, options).area

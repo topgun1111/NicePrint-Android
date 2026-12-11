@@ -211,7 +211,7 @@ class WorkspaceSmoke : Instrumentation() {
                     check((pages.get(activity) as List<*>)[position] == initial[0])
                 }
                 check(button("right").isShown && button("down").isShown)
-                check(!button("left").isEnabled && !button("up").isEnabled)
+                check(button("left").isEnabled && button("up").isEnabled)
                 check(button("right").isEnabled && button("right").performClick())
                 verify(1)
                 check(button("down").isEnabled && button("down").performClick())
@@ -220,7 +220,28 @@ class WorkspaceSmoke : Instrumentation() {
                 verify(2)
                 check(button("up").isEnabled && button("up").performClick())
                 verify(0)
-                check(!button("left").isEnabled && !button("up").isEnabled)
+                check(button("left").isEnabled && button("up").isEnabled)
+
+                // Two across has no vertical neighbor. The arrows must still move a
+                // square photo within the taller slot, then Fill stretches to its bounds.
+                val square = page.copy(size = Size(600, 600))
+                pages.set(activity, listOf(square, square.copy(name = "Second")))
+                options.set(activity, Options(mode = Mode.ACROSS, orientation = Orientation.PORTRAIT))
+                selection.setInt(activity, 0)
+                rebuild.invoke(activity, false)
+                fun first() = (pages.get(activity) as List<*>).first() as Page
+                check(button("up").isEnabled && button("down").isEnabled)
+                check(button("up").performClick())
+                val up = checkNotNull(first().placement)
+                check(button("down").performClick())
+                val down = checkNotNull(first().placement)
+                check(down.y > up.y)
+                check(down.h == up.h)
+                val fill = checkNotNull(activity.window.decorView.findViewWithTag<android.view.View>("Stretch selected image to fill"))
+                check(fill.isShown && fill.isEnabled && fill.performClick())
+                check(first().placement == Box(0f, 0f, 1f, 1f))
+                check(fill.performLongClick())
+                check(first().placement == null)
             } finally {
                 pages.set(activity, emptyList<Page>())
                 options.set(activity, previous)

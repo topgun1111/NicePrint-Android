@@ -118,6 +118,39 @@ class LayoutTest {
         assertNull(partial.neighbor(1, 0, 1))
     }
 
+    @Test fun verticalArrowsMoveWithinHorizontalPairWhenThereIsSpace() {
+        val options = Options(mode = Mode.ACROSS, orientation = Orientation.PORTRAIT)
+        val page = PageGeometry(Size(600, 600), photo = true)
+        val side = Layout(listOf(page, page), options).plan(0)
+        val slot = side.slots.first()
+        assertNull(side.neighbor(0, 0, -1))
+        assertNull(side.neighbor(0, 0, 1))
+        val original = page.content(slot.box, options, slot.autoTurn)
+        val up = checkNotNull(page.nudgedPlacement(slot.box, options, slot.autoTurn, 0, -1))
+        val down = checkNotNull(page.nudgedPlacement(slot.box, options, slot.autoTurn, 0, 1))
+        assertTrue(up.y < down.y)
+        val shifted = page.copy(placement = up, rotationLocked = true).content(slot.box, options)
+        assertTrue(shifted.y < original.y)
+        assertEquals(original.h, shifted.h, .01f)
+        assertEquals(original.w, shifted.w, .01f)
+        val filled = page.copy(placement = Box(0f, 0f, 1f, 1f), rotationLocked = true)
+        assertEquals(slot.box, filled.content(slot.box, options))
+        assertNull(filled.nudgedPlacement(slot.box, options, 0, 0, 1))
+    }
+
+    @Test fun stretchAndNudgeDoNotChangeAutomaticSheetArrangement() {
+        val page = PageGeometry(Size(900, 600), photo = true)
+        val other = PageGeometry(Size(600, 900), photo = true)
+        val settings = Options(mode = Mode.TWO_PLUS_ONE)
+        val before = Layout(listOf(page, other, other), settings).plan(0)
+        val changed = page.copy(turns = before.slots.first().autoTurn,
+            placement = Box(0f, 0f, 1f, 1f), rotationLocked = true)
+        val after = Layout(listOf(changed, other, other), settings).plan(0)
+        assertEquals(before.size, after.size)
+        assertEquals(before.grid, after.grid)
+        assertEquals(before.slots.map { it.box }, after.slots.map { it.box })
+    }
+
     @Test fun noEnlargementKeepsPhysicalImageSize() {
         val result = fit(Size(72, 144), Box(0f, 0f, 300f, 500f), enlarge = false)
         assertEquals(Box(114f, 178f, 72f, 144f), result)
