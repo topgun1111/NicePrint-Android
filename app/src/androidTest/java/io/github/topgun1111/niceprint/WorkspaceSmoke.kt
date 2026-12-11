@@ -33,6 +33,13 @@ class WorkspaceSmoke : Instrumentation() {
         val screen = startActivitySync(Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         waitForIdleSync()
         check(screen.window.decorView.isShown) { "Workspace did not open." }
+        runOnMainSync {
+            val toolbar = checkNotNull(screen.window.decorView.findViewWithTag<android.widget.LinearLayout>("Primary editor toolbar"))
+            val actions = (0 until toolbar.childCount).mapNotNull { toolbar.getChildAt(it).contentDescription?.toString() }
+            check(actions == listOf("Menu", "Print", "Save as PDF or PNG", "Add files",
+                "Previous printed side", "Next printed side", "Zoom in", "Zoom out",
+                "Fit whole paper", "Printer maintenance")) { "Unexpected toolbar actions: " + actions }
+        }
         val root = File(context.cacheDir, "smoke-" + UUID.randomUUID()).apply { mkdirs() }
         try {
             checkAutoRotation(root)

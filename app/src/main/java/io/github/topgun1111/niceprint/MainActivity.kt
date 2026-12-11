@@ -191,7 +191,10 @@ class MainActivity : Activity() {
 
     private fun createUi() {
         val root = column()
-        val toolbar = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        val toolbar = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            tag = "Primary editor toolbar"
+        }
         fun tool(icon: String, name: String, action: (View) -> Unit) {
             toolbar.addView(label(icon, 20f).apply {
                 gravity = Gravity.CENTER
@@ -217,18 +220,9 @@ class MainActivity : Activity() {
         rule()
         tool("+", "Zoom in") { paper.setZoom(paper.zoom * 1.25f) }
         tool("−", "Zoom out") { paper.setZoom(paper.zoom / 1.25f) }
-        tool("▦", "Choose layout") { choose("Layout", Mode.entries.map(Mode::label), options.mode.ordinal) {
-            change(options.copy(mode = Mode.entries[it]))
-        } }
         tool("□", "Fit whole paper") { paper.setZoom(1f) }
         rule()
-        tool("↻", "Rotate paper") {
-            val landscape = job.layout.sideCount > 0 && editorSide(index).size.let { it.w > it.h }
-            change(options.copy(orientation = if (landscape) Orientation.PORTRAIT else Orientation.LANDSCAPE))
-        }
         tool("⚙", "Printer maintenance", ::printerMaintenance)
-        tool("≡", "Print queue") { printQueue() }
-        tool("↑", "Check for updates") { checkUpdates() }
         root.addView(HorizontalScrollView(this).apply {
             setBackgroundColor(Color.rgb(203, 203, 203))
             isHorizontalScrollBarEnabled = false
@@ -577,7 +571,7 @@ class MainActivity : Activity() {
     }
 
     private fun mainMenu(anchor: View) = popup(anchor, listOf(
-        "Add files…" to { open() }, "Open print snapshot…" to { open(true) },
+        "Open print snapshot…" to { open(true) },
         "Close editor" to { closeEditor() },
         "Enable NicePrint printer…" to { captureSettings() },
         "Printers…" to { printerMenu() }, "Print queue" to { printQueue() },
