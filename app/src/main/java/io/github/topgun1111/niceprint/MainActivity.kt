@@ -50,6 +50,7 @@ class MainActivity : Activity() {
     private lateinit var rotateLeft: TextView
     private lateinit var rotateRight: TextView
     private lateinit var rotationHint: TextView
+    private val moveButtons = linkedMapOf<Pair<Int, Int>, TextView>()
     private lateinit var status: TextView
     private lateinit var summary: TextView
     private lateinit var panels: LinearLayout
@@ -267,9 +268,34 @@ class MainActivity : Activity() {
             leftMargin = dp(6); rightMargin = dp(6)
         })
         rotationBar.addView(rotateRight, LinearLayout.LayoutParams(dp(52), dp(44)))
+        // Separate the move tools from rotation, using the bottom preview margin.
+        // This keeps the controls usable even on a narrow folded phone.
+        val moveBar = LinearLayout(this).apply {
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.rgb(233, 233, 233))
+        }
+        moveButtons.clear()
+        fun moveButton(symbol: String, title: String, dx: Int, dy: Int) {
+            val button = label(symbol, 24f).apply {
+                gravity = Gravity.CENTER
+                contentDescription = title
+                tooltipText = title
+                tag = title
+                background = selectable()
+                isFocusable = true
+                setOnClickListener { moveVisiblePage(dx, dy) }
+            }
+            moveButtons[dx to dy] = button
+            moveBar.addView(button, LinearLayout.LayoutParams(dp(52), dp(44)))
+        }
+        moveButton("←", "Move selected image left", -1, 0)
+        moveButton("↑", "Move selected image up", 0, -1)
+        moveButton("↓", "Move selected image down", 0, 1)
+        moveButton("→", "Move selected image right", 1, 0)
         previewPane = column().apply {
             addView(rotationBar, LinearLayout.LayoutParams(-1, dp(44)))
             addView(paper, LinearLayout.LayoutParams(-1, 0, 1f))
+            addView(moveBar, LinearLayout.LayoutParams(-1, dp(44)))
         }
         root.addView(middle, LinearLayout.LayoutParams(-1, 0, 1f))
         val footer = column().apply {
@@ -640,16 +666,38 @@ class MainActivity : Activity() {
             button.isEnabled = visible.isNotEmpty()
             button.alpha = if (button.isEnabled) 1f else .35f
         }
+        val side = if (target != null && visible.size > 1) editorSide(index) else null
+        for ((direction, button) in moveButtons) {
+            button.isEnabled = target != null &&
+                side?.neighbor(target, direction.first, direction.second) != null
+            button.alpha = if (button.isEnabled) 1f else .35f
+        }
+    }
+
+    private fun moveVisiblePage(dx: Int, dy: Int) {
+        if (busy || job.layout.sideCount == 0) return
+        val visible = job.layout.indexes(index).filter { it in pages.indices }
+        val target = selected.takeIf { it in visible } ?: visible.singleOrNull()
+        if (target == null) {
+            showStatus("Tap an image on this side, then use the move arrows.")
+            return
+        }
+        swapDirection(target, dx, dy)
     }
 
     private fun swapDirection(page: Int, dx: Int, dy: Int) {
-        val side = editorSide(job.layout.sideOf(page))
-        val source = side.slots.first { it.index == page }.box
-        val target = side.slots.filter { it.index >= 0 && it.index != page }.filter {
-            if (dx != 0) it.box.y == source.y && (it.box.x - source.x) * dx > 0
-            else it.box.x == source.x && (it.box.y - source.y) * dy > 0
-        }.minByOrNull { kotlin.math.abs(it.box.x - source.x) + kotlin.math.abs(it.box.y - source.y) }
-        target?.let { swap(page, it.index) }
+        if (busy || page !in pages.indices) return
+        val target = editorSide(job.layout.sideOf(page)).neighbor(page, dx, dy)
+        if (target != null) {
+            swap(page, target)
+            val direction = when {
+                dx < 0 -> "left"
+                dx > 0 -> "right"
+                dy < 0 -> "up"
+                else -> "down"
+            }
+            showStatus("Image moved " + direction)
+        } else showStatus("No image in that direction on this side.")
     }
 
     private fun swap(a: Int, b: Int) {

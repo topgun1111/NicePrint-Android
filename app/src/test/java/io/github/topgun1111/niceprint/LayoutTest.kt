@@ -102,6 +102,22 @@ class LayoutTest {
         }
     }
 
+    @Test fun moveArrowsFindOnlyNeighborsOnTheCurrentSide() {
+        val settings = Options(mode = Mode.CUSTOM, orientation = Orientation.PORTRAIT, front = Grid(2, 2))
+        val side = Layout(List(4) { PageGeometry(portrait) }, settings).plan(0)
+        assertEquals(1, side.neighbor(0, 1, 0))
+        assertEquals(2, side.neighbor(0, 0, 1))
+        assertEquals(0, side.neighbor(1, -1, 0))
+        assertEquals(0, side.neighbor(2, 0, -1))
+        assertEquals(3, side.neighbor(2, 1, 0))
+        assertNull(side.neighbor(0, -1, 0))
+        assertNull(side.neighbor(0, 0, -1))
+        assertNull(side.neighbor(0, 1, 1))
+        val partial = Layout(List(3) { PageGeometry(portrait) }, settings).plan(0)
+        assertNull(partial.neighbor(2, 1, 0))
+        assertNull(partial.neighbor(1, 0, 1))
+    }
+
     @Test fun noEnlargementKeepsPhysicalImageSize() {
         val result = fit(Size(72, 144), Box(0f, 0f, 300f, 500f), enlarge = false)
         assertEquals(Box(114f, 178f, 72f, 144f), result)

@@ -56,7 +56,22 @@ internal data class PageGeometry(
 }
 
 internal data class Slot(val index: Int, val box: Box, val autoTurn: Int = 0)
-internal data class Side(val size: Size, val slots: List<Slot>, val grid: Grid)
+internal data class Side(val size: Size, val slots: List<Slot>, val grid: Grid) {
+    // Adjacent occupied slot in a cardinal direction; never cross to another sheet side.
+    fun neighbor(page: Int, dx: Int, dy: Int): Int? {
+        if (kotlin.math.abs(dx) + kotlin.math.abs(dy) != 1) return null
+        val source = slots.firstOrNull { it.index == page && page >= 0 }?.box ?: return null
+        val sx = source.x + source.w / 2f
+        val sy = source.y + source.h / 2f
+        return slots.asSequence().filter { it.index >= 0 && it.index != page }.mapNotNull { slot ->
+            val x = slot.box.x + slot.box.w / 2f - sx
+            val y = slot.box.y + slot.box.h / 2f - sy
+            val forward = x * dx + y * dy
+            val across = kotlin.math.abs(x * dy - y * dx)
+            if (forward > .01f && across < .01f) slot.index to forward else null
+        }.minByOrNull { it.second }?.first
+    }
+}
 internal data class Margins(val left: Float, val top: Float, val right: Float, val bottom: Float)
 
 internal class Layout(private val pages: List<PageGeometry>, val options: Options) {

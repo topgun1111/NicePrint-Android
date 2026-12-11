@@ -37,6 +37,7 @@ class WorkspaceSmoke : Instrumentation() {
         try {
             checkAutoRotation(root)
             checkManualRotation(screen, root)
+            checkMoveButtons(screen, root)
             val servers = org.json.JSONArray("""[{"ip":"100.70.0.11","ok":true},{"ip":"192.168.1.20","ok":false},{"ip":"8.8.8.8","ok":true}]""")
             val peers = org.json.JSONArray("""[{"ip":"192.168.1.20","ips":["100.70.0.11","100.70.0.12","100.70.0.13"]}]""")
             check(PcSharePeers.candidates(servers, peers, org.json.JSONArray("""["100.70.0.13"]""")) ==
@@ -181,6 +182,49 @@ class WorkspaceSmoke : Instrumentation() {
             } finally {
                 pages.set(activity, emptyList<Page>())
                 options.set(activity, originalOptions)
+                rebuild.invoke(activity, false)
+            }
+        }
+    }
+
+    private fun checkMoveButtons(screen: Activity, root: File) {
+        val page = openPages(fixture(root, "move.png", Color.RED), "Move").single()
+        val initial = List(4) { page.copy(name = "Image " + it) }
+        val activity = screen as MainActivity
+        val cls = MainActivity::class.java
+        val pages = cls.getDeclaredField("pages").apply { isAccessible = true }
+        val options = cls.getDeclaredField("options").apply { isAccessible = true }
+        val selection = cls.getDeclaredField("selected").apply { isAccessible = true }
+        val rebuild = cls.getDeclaredMethod("rebuild", Boolean::class.javaPrimitiveType!!).apply { isAccessible = true }
+        runOnMainSync {
+            val previous = options.get(activity)
+            try {
+                pages.set(activity, initial)
+                options.set(activity, Options(mode = Mode.CUSTOM, orientation = Orientation.PORTRAIT, front = Grid(2, 2)))
+                selection.setInt(activity, 0)
+                rebuild.invoke(activity, false)
+                fun button(direction: String): android.view.View =
+                    checkNotNull(activity.window.decorView.findViewWithTag("Move selected image " + direction))
+                fun selected() = selection.getInt(activity)
+                fun verify(position: Int) {
+                    check(selected() == position)
+                    check((pages.get(activity) as List<*>)[position] == initial[0])
+                }
+                check(button("right").isShown && button("down").isShown)
+                check(!button("left").isEnabled && !button("up").isEnabled)
+                check(button("right").isEnabled && button("right").performClick())
+                verify(1)
+                check(button("down").isEnabled && button("down").performClick())
+                verify(3)
+                check(button("left").isEnabled && button("left").performClick())
+                verify(2)
+                check(button("up").isEnabled && button("up").performClick())
+                verify(0)
+                check(!button("left").isEnabled && !button("up").isEnabled)
+            } finally {
+                pages.set(activity, emptyList<Page>())
+                options.set(activity, previous)
+                selection.setInt(activity, -1)
                 rebuild.invoke(activity, false)
             }
         }

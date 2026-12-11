@@ -12,7 +12,7 @@ The first copy uses Kotlin and Android Views with a custom paper canvas. This ke
 
 ### Fitting photos on a sheet
 
-With **2 up** and **Orientation → Auto**, NicePrint checks both paper orientations and both arrangements. It chooses the fit with the greatest image coverage, keeps the whole photo visible, and favors upright photos when the fit is equal. Use **2 across** or **2 stacked** to pin the arrangement. Multi-up layouts can turn a photo by 90° when it gains space. A manual photo rotation takes precedence. Tap a photo (or open a single-image side) and use the left/right rotation buttons above the preview. Each click turns the visible image by 90° without automatically changing the sheet arrangement. The same rotation is used in printed and exported output.
+With **2 up** and **Orientation → Auto**, NicePrint checks both paper orientations and both arrangements. It chooses the fit with the greatest image coverage, keeps the whole photo visible, and favors upright photos when the fit is equal. Use **2 across** or **2 stacked** to pin the arrangement. Multi-up layouts can turn a photo by 90° when it gains space. A manual photo rotation takes precedence. Tap a photo (or open a single-image side) and use the left/right rotation buttons above the preview. Each click turns the visible image by 90° without automatically changing the sheet arrangement. The same rotation is used in printed and exported output. Four arrows below the preview move the selected image by swapping it with an occupied neighboring slot on the same printed side. Arrows without a valid destination are disabled, and selection follows the moved image.
 
 ### Printing and snapshots
 
