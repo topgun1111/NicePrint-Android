@@ -301,7 +301,7 @@ class MainActivity : Activity() {
             isFocusable = true
             setOnClickListener { stretchVisiblePage() }
             setOnLongClickListener {
-                visibleTarget()?.let { page -> edit(page) { it.copy(placement = null) } }
+                visibleTarget()?.let { page -> edit(page) { it.copy(placement = null, fillRestore = null) } }
                 true
             }
         }
@@ -582,9 +582,9 @@ class MainActivity : Activity() {
         "Printers…" to { printerMenu() }, "Print queue" to { printQueue() },
         "Check for updates…" to { checkUpdates() },
         "Snapshot manager" to { recent() }, "Save editable snapshot" to { manualSnapshot() },
-        "Fill selected page" to { place(selected, full()) },
+        "Fill selected page" to { fillPage(selected) },
         "Fill this side" to { fillSide() },
-        "Reset selected page size" to { edit(selected) { it.copy(placement = null) } },
+        "Reset selected page size" to { edit(selected) { it.copy(placement = null, fillRestore = null) } },
         "Undo page removal" to { undo() },
         (if (paper.panOnly) "Select and resize page" else "Hand tool — pan") to {
             paper.panOnly = !paper.panOnly
@@ -616,8 +616,8 @@ class MainActivity : Activity() {
             "Move down on this side" to { swapDirection(page, 0, 1) },
             "Move earlier in job" to { swap(page, page - 1) },
             "Move later in job" to { swap(page, page + 1) },
-            "Fill selected page" to { place(page, full()) },
-            "Reset page size" to { edit(page) { it.copy(placement = null) } },
+            "Fill selected page" to { fillPage(page) },
+            "Reset page size" to { edit(page) { it.copy(placement = null, fillRestore = null) } },
             "Edit note" to { tab = 2; panelOpen = true; arrange() },
             "Repeat page" to { duplicate(page) },
             "Remove from job" to { remove(page) }
@@ -627,12 +627,11 @@ class MainActivity : Activity() {
         }.setNegativeButton("Cancel", null).show()
     }
 
-    private fun full() = Box(0f, 0f, 1f, 1f)
     private fun fillSide() {
         if (job.layout.sideCount == 0 || options.mode == Mode.BYPASS) return
         val slots = editorSide(index).slots.filter { it.index >= 0 }.associateBy { it.index }
         pages = pages.mapIndexed { position, page ->
-            slots[position]?.let { page.copy(turns = (page.turns + it.autoTurn) % 4, placement = full(), rotationLocked = true) } ?: page
+            slots[position]?.let { page.filledFrom(it.autoTurn) } ?: page
         }
         rebuild()
     }
@@ -642,7 +641,7 @@ class MainActivity : Activity() {
 
     private fun place(page: Int, box: Box) {
         if (busy || page !in pages.indices || options.mode == Mode.BYPASS) return
-        edit(page) { it.copy(turns = (it.turns + autoTurn(page)) % 4, placement = box, rotationLocked = true) }
+        edit(page) { it.copy(turns = (it.turns + autoTurn(page)) % 4, placement = box, rotationLocked = true, fillRestore = null) }
     }
 
     private fun visibleTarget(): Int? {
@@ -651,12 +650,23 @@ class MainActivity : Activity() {
         return selected.takeIf { it in visible } ?: visible.singleOrNull()
     }
 
+    private fun fillPage(page: Int) {
+        if (busy || page !in pages.indices || options.mode == Mode.BYPASS) return
+        val turn = autoTurn(page)
+        edit(page) { it.filledFrom(turn) }
+    }
+
     private fun stretchVisiblePage() {
         if (busy || options.mode == Mode.BYPASS) return
         val target = visibleTarget() ?: return showStatus("Tap an image to stretch it to fill.")
         selected = target
-        place(target, full())
-        showStatus("Image stretched to fill its printable slot")
+        if (pages[target].isFilled) {
+            edit(target) { it.restoredFill() }
+            showStatus("Previous image size restored")
+        } else {
+            fillPage(target)
+            showStatus("Image stretched to fill its printable slot")
+        }
     }
 
     private fun rotateVisiblePage(turn: Int) {
@@ -703,6 +713,10 @@ class MainActivity : Activity() {
         }
         stretchButton.isEnabled = editable
         stretchButton.alpha = if (editable) 1f else .35f
+        val filled = target?.let { pages[it].isFilled } == true
+        stretchButton.text = if (filled) "↔ Restore" else "↔ Fill"
+        stretchButton.contentDescription = if (filled) "Restore previous image size" else "Stretch selected image to fill"
+        stretchButton.tooltipText = if (filled) "Restore previous size and position" else "Stretch to fill image slot"
     }
 
     private fun moveVisiblePage(dx: Int, dy: Int) {

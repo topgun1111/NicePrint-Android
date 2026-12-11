@@ -50,6 +50,14 @@ internal object Snapshots {
                 item.put("Placement", JSONObject().put("X", it.x).put("Y", it.y)
                     .put("Width", it.w).put("Height", it.h))
             }
+            page.fillRestore?.let { restore ->
+                val state = JSONObject().put("Turns", restore.turns).put("RotationLocked", restore.rotationLocked)
+                restore.placement?.let {
+                    state.put("Placement", JSONObject().put("X", it.x).put("Y", it.y)
+                        .put("Width", it.w).put("Height", it.h))
+                }
+                item.put("NicePrintFillRestore", state)
+            }
             pages.put(item)
         }
         val manifest = JSONObject().put("Version", 1).put("Settings", desktopSettings)
@@ -136,18 +144,24 @@ internal object Snapshots {
                 val pages = (0 until storedPages.length()).map { index ->
                     val entry = storedPages.getJSONObject(index)
                     val current = sources[entry.getInt("Asset")][entry.getInt("SourceIndex")]
-                    val placement = entry.optJSONObject("Placement")?.let {
+                    fun readPlacement(parent: JSONObject): Box? = parent.optJSONObject("Placement")?.let {
                         val box = Box(it.getDouble("X").toFloat(), it.getDouble("Y").toFloat(),
                             it.getDouble("Width").toFloat(), it.getDouble("Height").toFloat())
                         require(box.x >= 0 && box.y >= 0 && box.w > 0 && box.h > 0 &&
                             box.x + box.w <= 1.001f && box.y + box.h <= 1.001f) { "Invalid snapshot placement" }
                         box
                     }
+                    val placement = readPlacement(entry)
+                    val restore = entry.optJSONObject("NicePrintFillRestore")?.let { saved ->
+                        val oldTurns = saved.getInt("Turns")
+                        require(oldTurns in 0..3)
+                        FillRestore(readPlacement(saved), oldTurns, saved.optBoolean("RotationLocked"))
+                    }
                     val turns = entry.getInt("QuarterTurns")
                     val note = entry.getString("Note")
                     require(turns in 0..3 && note.length <= 120)
                     current.copy(name = entry.getString("JobName"), note = note, turns = turns, placement = placement,
-                        rotationLocked = entry.optBoolean("RotationLocked"))
+                        rotationLocked = entry.optBoolean("RotationLocked"), fillRestore = restore)
                 }
                 val saved = data.getJSONObject("Settings")
                 val layout = saved.getJSONObject("Layout")

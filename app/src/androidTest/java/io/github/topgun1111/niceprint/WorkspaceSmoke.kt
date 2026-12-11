@@ -93,6 +93,15 @@ class WorkspaceSmoke : Instrumentation() {
                 val hd = Snapshots.galleryPreview(snapshot, root)
                 try { check(maxOf(hd.width, hd.height) == 1800 && sample(hd, Color.RED) && sample(hd, Color.BLUE)) }
                 finally { hd.recycle() }
+                val original = job.pages.last().copy(placement = Box(.1f, .2f, .7f, .6f), turns = 1, rotationLocked = true)
+                val filled = original.filledFrom(0)
+                check(filled.filledFrom(0) == filled && filled.restoredFill() == original)
+                val fillFile = Snapshots.save(Job(listOf(filled), Options()), history)
+                try {
+                    val loaded = Snapshots.load(fillFile, root).pages.single()
+                    check(loaded.isFilled && loaded.restoredFill().placement == original.placement)
+                    check(loaded.restoredFill().turns == original.turns)
+                } finally { fillFile.delete() }
                 val galleryJob = Job(job.pages + job.pages, job.options)
                 val multi = Snapshots.save(galleryJob, history, plan = { galleryJob.layout.plan(it, margins = Margins(30f, 30f, 30f, 30f)) },
                     firstSide = galleryJob.layout.plan(0, margins = Margins(30f, 30f, 30f, 30f)))
@@ -273,8 +282,20 @@ class WorkspaceSmoke : Instrumentation() {
                 val fill = checkNotNull(activity.window.decorView.findViewWithTag<android.view.View>("Stretch selected image to fill"))
                 check(fill.isShown && fill.isEnabled && fill.performClick())
                 check(first().placement == Box(0f, 0f, 1f, 1f))
+                check((fill as android.widget.TextView).text.toString().contains("Restore"))
+                check(fill.performClick())
+                check(first() == initial[0])
+                check(fill.text.toString().contains("Fill"))
+                val before = initial[0].copy(placement = Box(.1f, .2f, .7f, .6f), turns = 1, rotationLocked = true)
+                pages.set(activity, listOf(before) + initial.drop(1))
+                rebuild.invoke(activity, false)
+                check(fill.performClick())
+                check(first().isFilled)
+                check(fill.performClick())
+                check(first() == before)
+                check(fill.performClick())
                 check(fill.performLongClick())
-                check(first().placement == null)
+                check(first().placement == null && first().fillRestore == null)
             } finally {
                 pages.set(activity, emptyList<Page>())
                 options.set(activity, previous)

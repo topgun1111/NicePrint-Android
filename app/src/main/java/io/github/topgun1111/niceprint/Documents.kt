@@ -22,16 +22,33 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
+internal data class FillRestore(val placement: Box?, val turns: Int, val rotationLocked: Boolean)
+
 internal data class Page(
     val file: File, val name: String, val number: Int, val size: Size, val pdf: Boolean,
-    val turns: Int = 0, val note: String = "", val placement: Box? = null, val rotationLocked: Boolean = false
+    val turns: Int = 0, val note: String = "", val placement: Box? = null, val rotationLocked: Boolean = false,
+    val fillRestore: FillRestore? = null
 ) {
     val geometry = PageGeometry(size, photo = !pdf, turns = turns, hasNote = note.isNotBlank(),
         placement = placement, rotationLocked = rotationLocked)
 
+    val isFilled get() = placement == Box(0f, 0f, 1f, 1f)
+
+    fun filledFrom(autoTurn: Int): Page = if (isFilled) this else copy(
+        turns = Math.floorMod(turns + autoTurn, 4), placement = Box(0f, 0f, 1f, 1f),
+        rotationLocked = true, fillRestore = FillRestore(placement, turns, rotationLocked))
+
+    fun restoredFill(): Page {
+        val previous = fillRestore
+        return if (isFilled && previous != null) copy(placement = previous.placement,
+            turns = previous.turns, rotationLocked = previous.rotationLocked, fillRestore = null)
+        else if (isFilled) copy(placement = null, fillRestore = null)
+        else this
+    }
+
     // A manual turn is relative to what the user saw, including a previous automatic turn.
     fun rotatedFrom(autoTurn: Int, direction: Int): Page = copy(
-        turns = Math.floorMod(turns + autoTurn + direction, 4), placement = null, rotationLocked = true)
+        turns = Math.floorMod(turns + autoTurn + direction, 4), placement = null, rotationLocked = true, fillRestore = null)
 }
 
 internal data class Job(val pages: List<Page>, val options: Options, val copies: Int = 1) {
