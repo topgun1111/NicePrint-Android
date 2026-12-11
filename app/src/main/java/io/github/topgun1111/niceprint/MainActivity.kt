@@ -86,6 +86,7 @@ class MainActivity : Activity() {
     private val printerQueries = Executors.newSingleThreadExecutor()
     private val lanSearch = Executors.newFixedThreadPool(4)
     private var finding: AlertDialog? = null
+    private var snapshotGallery: SnapshotGallery? = null
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
@@ -173,6 +174,7 @@ class MainActivity : Activity() {
         thumbnails.evictAll()
         previews.evictAll()
         finding?.dismiss()
+        snapshotGallery?.dismiss()
         lanSearch.shutdownNow()
         printerQueries.shutdownNow()
         if (!isChangingConfigurations) disk.execute { session.close() }
@@ -218,9 +220,12 @@ class MainActivity : Activity() {
         tool("‹", "Previous printed side") { moveSide(-1) }
         tool("›", "Next printed side") { moveSide(1) }
         rule()
-        tool("+", "Zoom in") { paper.setZoom(paper.zoom * 1.25f) }
-        tool("−", "Zoom out") { paper.setZoom(paper.zoom / 1.25f) }
+        tool("↻", "Rotate paper") {
+            val landscape = job.layout.sideCount > 0 && editorSide(index).size.let { it.w > it.h }
+            change(options.copy(orientation = if (landscape) Orientation.PORTRAIT else Orientation.LANDSCAPE))
+        }
         tool("□", "Fit whole paper") { paper.setZoom(1f) }
+        tool("▧", "Snapshot manager") { recent() }
         rule()
         tool("⚙", "Printer maintenance", ::printerMaintenance)
         root.addView(HorizontalScrollView(this).apply {
@@ -576,7 +581,7 @@ class MainActivity : Activity() {
         "Enable NicePrint printer…" to { captureSettings() },
         "Printers…" to { printerMenu() }, "Print queue" to { printQueue() },
         "Check for updates…" to { checkUpdates() },
-        "Recent Prints" to { recent() }, "Save editable snapshot" to { manualSnapshot() },
+        "Snapshot manager" to { recent() }, "Save editable snapshot" to { manualSnapshot() },
         "Fill selected page" to { place(selected, full()) },
         "Fill this side" to { fillSide() },
         "Reset selected page size" to { edit(selected) { it.copy(placement = null) } },
@@ -1008,49 +1013,24 @@ class MainActivity : Activity() {
     }
 
     private fun recent() {
-        work("Loading recent prints…", {
-            history.listFiles { file -> file.extension == "niceprint" }.orEmpty()
-                .sortedByDescending(File::lastModified).take(40).map { it to Snapshots.thumbnail(it) }
-        }) { entries ->
-            showStatus("Ready")
-            if (entries.isEmpty()) {
-                AlertDialog.Builder(this).setTitle("Recent Prints").setMessage("No saved snapshots").setPositiveButton("OK", null).show()
-                return@work
-            }
-            val list = ListView(this)
-            list.adapter = object : BaseAdapter() {
-                override fun getCount() = entries.size
-                override fun getItem(position: Int) = entries[position]
-                override fun getItemId(position: Int) = position.toLong()
-                override fun getView(position: Int, view: View?, parent: android.view.ViewGroup): View {
-                    val (file, bitmap) = getItem(position)
-                    return LinearLayout(this@MainActivity).apply {
-                        gravity = Gravity.CENTER_VERTICAL
-                        setPadding(dp(8), dp(4), dp(8), dp(4))
-                        addView(ImageView(context).apply { setImageBitmap(bitmap) }, LinearLayout.LayoutParams(dp(52), dp(62)))
-                        addView(label(file.nameWithoutExtension, 12f), LinearLayout.LayoutParams(0, -2, 1f))
-                    }
-                }
-            }
-            val dialog = AlertDialog.Builder(this).setTitle("Recent Prints").setView(list).setNegativeButton("Close", null).create()
-            list.setOnItemClickListener { _, _, position, _ ->
-                val file = entries[position].first
-                dialog.dismiss()
-                choose("Print snapshot", listOf("Open editable snapshot", "Export .niceprint file")) {
-                    if (it == 0) confirmReplace { work("Opening snapshot…", { Snapshots.load(file, workspace) }, ::applySnapshot) }
-                    else {
-                        snapshotToExport = file
-                        makeFile(SNAPSHOT_MIME_TYPE, file.name, EXPORT_SNAPSHOT)
-                    }
-                }
-            }
-            dialog.show()
-        }
+        if (busy) return showStatus("Wait for the current operation")
+        if (snapshotGallery != null) return
+        snapshotGallery = SnapshotGallery(this, history,
+            onOpen = { file ->
+                confirmReplace { work("Opening snapshot…", { Snapshots.load(file, workspace) }, ::applySnapshot) }
+            },
+            onExport = { file ->
+                snapshotToExport = file
+                makeFile(SNAPSHOT_MIME_TYPE, file.name, EXPORT_SNAPSHOT)
+            },
+            onClosed = { snapshotGallery = null }
+        ).also { it.show() }
     }
 
     private fun saveSnapshot(request: Job, firstSide: Side = request.layout.plan(0),
-                             destination: String? = null, paperSource: String? = null): File =
-        Snapshots.save(request, history, firstSide, destination, paperSource).also { SnapshotProvider.invalidate(this) }
+                             destination: String? = null, paperSource: String? = null,
+                             plan: (Int) -> Side = { request.layout.plan(it) }): File =
+        Snapshots.save(request, history, firstSide, destination, paperSource, plan).also { SnapshotProvider.invalidate(this) }
 
     private fun manualSnapshot() {
         if (pages.isEmpty()) return showStatus("Add files to save a snapshot")
@@ -1383,12 +1363,12 @@ class MainActivity : Activity() {
                     }
                     val result = target.print(file, request, current.selected, source)
                     val saved = runCatching { saveSnapshot(request, plan(0), current.selected,
-                        current.trays.firstOrNull { it.id == source }?.name) }.isSuccess
+                        current.trays.firstOrNull { it.id == source }?.name, plan) }.isSuccess
                     result to saved
                 } finally { file.delete() }
             }) { (result, saved) ->
                 val state = if (result.printed) "Sent to the Windows printer." else "Queued on the PC."
-                showStatus(listOfNotNull(state, result.warning, "Snapshot saved.".takeIf { saved }).joinToString(" "))
+                showStatus(listOfNotNull(state, result.warning, if (saved) "Snapshot saved." else "Snapshot could not be saved.").joinToString(" "))
             }
         }
     }
@@ -1423,7 +1403,7 @@ class MainActivity : Activity() {
                 val plan: (Int) -> Side = { plannedSide(request, it, current, source) }
                 val ids = wifiPrint(target, current, request, source, workspace, plan)
                 ids.forEach { prefs.edit().putBoolean("ippJob:${target.connectionAddress}:$it", true).apply() }
-                val saved = runCatching { saveSnapshot(request, plan(0), current.name, source) }.isSuccess
+                val saved = runCatching { saveSnapshot(request, plan(0), current.name, source, plan) }.isSuccess
                 ids to saved
             }) { (ids, saved) ->
                 val number = ids.singleOrNull()?.let { " #$it" }.orEmpty()

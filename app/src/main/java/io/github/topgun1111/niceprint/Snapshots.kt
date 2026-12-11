@@ -20,7 +20,8 @@ internal object Snapshots {
     private val paperKinds = mapOf(Paper.A4 to 9, Paper.LETTER to 1, Paper.A3 to 8, Paper.LEGAL to 5)
 
     fun save(job: Job, folder: File, firstSide: Side = job.layout.plan(0),
-             printer: String? = null, tray: String? = null): File {
+             printer: String? = null, tray: String? = null,
+             plan: (Int) -> Side = { job.layout.plan(it) }): File {
         folder.mkdirs()
         val files = job.pages.map(Page::file).distinct()
         val suffixes = files.map { if (it.extension == "webp") ".png" else "." + it.extension }
@@ -53,27 +54,40 @@ internal object Snapshots {
         }
         val manifest = JSONObject().put("Version", 1).put("Settings", desktopSettings)
             .put("Extensions", JSONArray(suffixes)).put("Pages", pages)
+        // Preserve the actual printer-specific slot geometry for exact historical previews.
+        // Optional fields are ignored by the existing desktop snapshot reader.
+        val savedSides = JSONArray()
+        for (sideIndex in 0 until job.layout.sideCount) {
+            val side = if (sideIndex == 0) firstSide else plan(sideIndex)
+            val slots = JSONArray()
+            side.slots.forEach { slot ->
+                slots.put(JSONArray(listOf(slot.index, slot.box.x, slot.box.y, slot.box.w, slot.box.h, slot.autoTurn)))
+            }
+            savedSides.put(JSONObject().put("W", side.size.w).put("H", side.size.h)
+                .put("Columns", side.grid.columns).put("Rows", side.grid.rows).put("Slots", slots))
+        }
+        manifest.put("NicePrintSides", savedSides)
         val stamp = java.text.SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", java.util.Locale.ROOT).format(java.util.Date())
         val final = File(folder, "Print-" + stamp + "-" + UUID.randomUUID().toString().take(8) + ".niceprint")
         val temporary = File(folder, final.name + ".tmp")
         try {
-            val preview = previewBitmap(job, firstSide)
-            val cover = try {
-                Bitmap.createScaledBitmap(preview, 224, (224f * preview.height / preview.width).toInt(), true)
-            } finally {
-                preview.recycle()
-            }
-            ZipOutputStream(temporary.outputStream().buffered()).use { zip ->
-                val bytes = try { bmp(cover) } finally { cover.recycle() }
-                val thumbnail = ZipEntry("thumbnail.bmp").apply {
-                    method = ZipEntry.STORED
-                    size = bytes.size.toLong()
-                    compressedSize = size
-                    crc = CRC32().apply { update(bytes) }.value
-                }
-                zip.putNextEntry(thumbnail)
-                zip.write(bytes)
-                zip.closeEntry()
+            val preview = previewBitmap(job, firstSide, 1800)
+            try {
+                ZipOutputStream(temporary.outputStream().buffered()).use { zip ->
+                    val cover = Bitmap.createScaledBitmap(preview, 224, (224f * preview.height / preview.width).toInt().coerceAtLeast(1), true)
+                    val bytes = try { bmp(cover) } finally { if (cover !== preview) cover.recycle() }
+                    val thumbnail = ZipEntry("thumbnail.bmp").apply {
+                        method = ZipEntry.STORED
+                        size = bytes.size.toLong()
+                        compressedSize = size
+                        crc = CRC32().apply { update(bytes) }.value
+                    }
+                    zip.putNextEntry(thumbnail)
+                    zip.write(bytes)
+                    zip.closeEntry()
+                    zip.putNextEntry(ZipEntry("preview.jpg"))
+                    check(preview.compress(Bitmap.CompressFormat.JPEG, 94, zip))
+                    zip.closeEntry()
                 zip.putNextEntry(ZipEntry("job.json"))
                 zip.write(manifest.toString().toByteArray())
                 zip.closeEntry()
@@ -88,7 +102,8 @@ internal object Snapshots {
                     }
                     zip.closeEntry()
                 }
-            }
+                }
+            } finally { preview.recycle() }
             check(temporary.renameTo(final)) { "Could not finish saving snapshot" }
             return final
         } finally {
@@ -100,14 +115,7 @@ internal object Snapshots {
         val target = File(workspace, UUID.randomUUID().toString()).apply { mkdirs() }
         try {
             return ZipFile(file).use { zip ->
-                val manifestEntry = checkNotNull(zip.getEntry("job.json")) { "Snapshot manifest is missing" }
-                require(manifestEntry.size in 1..8_000_000) { "Invalid snapshot manifest size" }
-                val data = zip.getInputStream(manifestEntry).use { stream ->
-                    val bytes = ByteArray(manifestEntry.size.toInt())
-                    java.io.DataInputStream(stream).readFully(bytes)
-                    require(stream.read() == -1) { "Snapshot manifest exceeds its declared size" }
-                    JSONObject(bytes.toString(Charsets.UTF_8))
-                }
+                val data = manifest(zip)
                 require(data.getInt("Version") == 1) { "Unsupported snapshot version" }
                 val suffixes = data.getJSONArray("Extensions")
                 require(suffixes.length() in 1..1000) { "Invalid snapshot source count" }
@@ -163,6 +171,84 @@ internal object Snapshots {
             target.deleteRecursively()
             throw error
         }
+    }
+
+    private fun manifest(zip: ZipFile): JSONObject {
+        val entry = checkNotNull(zip.getEntry("job.json")) { "Snapshot manifest is missing" }
+        require(entry.size in 1..8_000_000) { "Invalid snapshot manifest size" }
+        return zip.getInputStream(entry).use { stream ->
+            val bytes = ByteArray(entry.size.toInt())
+            java.io.DataInputStream(stream).readFully(bytes)
+            require(stream.read() == -1) { "Snapshot manifest exceeds its declared size" }
+            JSONObject(bytes.toString(Charsets.UTF_8))
+        }
+    }
+
+    data class Info(val sides: Int, val pages: Int, val printer: String?)
+
+    fun info(file: File): Info = ZipFile(file).use { zip ->
+        val data = manifest(zip)
+        val count = data.getJSONArray("Pages").length()
+        val settings = data.getJSONObject("Settings")
+        val layout = settings.getJSONObject("Layout")
+        fun grid(key: String, fallback: Grid) = layout.optJSONObject(key)?.let {
+            Grid(it.getInt("Columns"), it.getInt("Rows"))
+        } ?: fallback
+        val options = Options(mode = Mode.entries[layout.getInt("Mode")],
+            duplex = layout.optBoolean("Duplex"), front = grid("FrontGrid", Grid(2, 1)),
+            back = grid("BackGrid", Grid(1, 1)))
+        require(count in 1..20_000)
+        val sideCount = Layout(List(count) { PageGeometry(Size(1, 1)) }, options).sideCount
+        Info(sideCount, count, settings.optString("Printer").takeUnless { it.isBlank() || it == "null" })
+    }
+
+    private fun savedPlan(file: File, index: Int, job: Job): Side? = ZipFile(file).use { zip ->
+        val stored = manifest(zip).optJSONArray("NicePrintSides")?.optJSONObject(index) ?: return@use null
+        val size = Size(stored.getInt("W"), stored.getInt("H"))
+        require(size.w in 1..2000 && size.h in 1..2000)
+        val grid = Grid(stored.getInt("Columns"), stored.getInt("Rows"))
+        val items = stored.getJSONArray("Slots")
+        require(items.length() <= grid.capacity)
+        val slots = (0 until items.length()).map { i ->
+            val row = items.getJSONArray(i)
+            val box = Box(row.getDouble(1).toFloat(), row.getDouble(2).toFloat(),
+                row.getDouble(3).toFloat(), row.getDouble(4).toFloat())
+            val page = row.getInt(0)
+            val turn = row.getInt(5)
+            require(page in -1 until job.pages.size && turn in 0..3 &&
+                box.x >= 0 && box.y >= 0 && box.w > 0 && box.h > 0 &&
+                box.x + box.w <= size.w + 1f && box.y + box.h <= size.h + 1f)
+            Slot(page, box, turn)
+        }
+        Side(size, slots, grid)
+    }
+
+    // New snapshots embed an HD cover; older ones are re-rendered from their sources.
+    // Other sides are rendered on demand rather than keeping duplicate page images.
+    fun galleryPreview(file: File, cache: File, index: Int = 0, edge: Int = 1800): Bitmap {
+        if (index == 0) {
+            val embedded = runCatching {
+                ZipFile(file).use { zip ->
+                    val entry = zip.getEntry("preview.jpg") ?: return@use null
+                    require(entry.size in 1..8_000_000)
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    zip.getInputStream(entry).use { BitmapFactory.decodeStream(it, null, bounds) }
+                    require(bounds.outWidth in 1..2048 && bounds.outHeight in 1..2048)
+                    var sample = 1
+                    while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= edge) sample *= 2
+                    zip.getInputStream(entry).use {
+                        BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample })
+                    }
+                }
+            }.getOrNull()
+            if (embedded != null) return embedded
+        }
+        val root = java.nio.file.Files.createTempDirectory(cache.toPath(), "snapshot-gallery-").toFile()
+        try {
+            val job = load(file, root)
+            require(index in 0 until job.layout.sideCount)
+            return previewBitmap(job, savedPlan(file, index, job) ?: job.layout.plan(index), edge)
+        } finally { root.deleteRecursively() }
     }
 
     private fun copyBounded(input: InputStream, file: File, expected: Long) {

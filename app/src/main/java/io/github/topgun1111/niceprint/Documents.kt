@@ -208,8 +208,9 @@ internal fun drawSide(canvas: Canvas, job: Job, side: Side, density: Float, prin
 
 internal fun Box.rect() = RectF(x, y, x + w, y + h)
 
-internal fun previewBitmap(job: Job, side: Side): Bitmap {
-    val scale = min(2f, 1200f / max(side.size.w, side.size.h))
+internal fun previewBitmap(job: Job, side: Side, maxEdge: Int = 1200): Bitmap {
+    val scale = if (maxEdge == 1200) min(2f, 1200f / max(side.size.w, side.size.h))
+        else maxEdge.coerceIn(240, 2048).toFloat() / max(side.size.w, side.size.h)
     val bitmap = Bitmap.createBitmap((side.size.w * scale).roundToInt(), (side.size.h * scale).roundToInt(), Bitmap.Config.ARGB_8888)
     try {
         val canvas = Canvas(bitmap)

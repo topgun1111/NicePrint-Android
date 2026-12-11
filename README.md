@@ -16,7 +16,11 @@ With **2 up** and **Orientation → Auto**, NicePrint checks both paper orientat
 
 ### Editor toolbar
 
-The top toolbar contains only the primary editing shortcuts: menu, print, export, add files, previous/next side, zoom in/out, fit whole paper, and printer maintenance. Layout and paper orientation remain in the Layout panel; print queue and update checking remain in the main menu. Image rotation and reordering stay beside the preview.
+The top toolbar contains only the primary editing shortcuts: menu, print, export, add files, previous/next side, rotate paper, fit whole paper, snapshot manager, and printer maintenance. Pinch gestures and Ctrl+mouse wheel still zoom the editor. Layout and paper orientation remain in the Layout panel; print queue and update checking remain in the main menu. Image rotation and reordering stay beside the preview.
+
+### Snapshot manager
+
+Open the gallery icon or Menu → Snapshot manager to browse every saved job, newest first, with large asynchronously loaded covers. Tap a job to inspect each printed side in HD (1800 pixels on the long edge), pinch to zoom, reopen for editing/reprinting, export the compatible `.niceprint` file, or explicitly delete that snapshot. New snapshots include an HD first-side cover and original print slot geometry; older snapshots are regenerated from their stored sources. Other sides render on demand. All successful print submissions and PDF exports retain editable snapshots in app-private persistent storage; no automatic age/count deletion is applied. Physical printer completion is not guaranteed by successful submission. Uninstalling the app removes its private history; export important snapshots for backup.
 
 ### Printing and snapshots
 

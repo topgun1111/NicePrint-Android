@@ -37,8 +37,8 @@ class WorkspaceSmoke : Instrumentation() {
             val toolbar = checkNotNull(screen.window.decorView.findViewWithTag<android.widget.LinearLayout>("Primary editor toolbar"))
             val actions = (0 until toolbar.childCount).mapNotNull { toolbar.getChildAt(it).contentDescription?.toString() }
             check(actions == listOf("Menu", "Print", "Save as PDF or PNG", "Add files",
-                "Previous printed side", "Next printed side", "Zoom in", "Zoom out",
-                "Fit whole paper", "Printer maintenance")) { "Unexpected toolbar actions: " + actions }
+                "Previous printed side", "Next printed side", "Rotate paper",
+                "Fit whole paper", "Snapshot manager", "Printer maintenance")) { "Unexpected toolbar actions: " + actions }
         }
         val root = File(context.cacheDir, "smoke-" + UUID.randomUUID()).apply { mkdirs() }
         try {
@@ -88,6 +88,19 @@ class WorkspaceSmoke : Instrumentation() {
                     val thumbnail = it.entries().nextElement()
                     check(thumbnail.name == "thumbnail.bmp" && thumbnail.method == java.util.zip.ZipEntry.STORED)
                 }
+                val info = Snapshots.info(snapshot)
+                check(info.pages == job.pages.size && info.sides == job.layout.sideCount)
+                val hd = Snapshots.galleryPreview(snapshot, root)
+                try { check(maxOf(hd.width, hd.height) == 1800 && sample(hd, Color.RED) && sample(hd, Color.BLUE)) }
+                finally { hd.recycle() }
+                val galleryJob = Job(job.pages + job.pages, job.options)
+                val multi = Snapshots.save(galleryJob, history, plan = { galleryJob.layout.plan(it, margins = Margins(30f, 30f, 30f, 30f)) },
+                    firstSide = galleryJob.layout.plan(0, margins = Margins(30f, 30f, 30f, 30f)))
+                try {
+                    check(Snapshots.info(multi).sides > 1)
+                    val second = Snapshots.galleryPreview(multi, root, 1)
+                    try { check(maxOf(second.width, second.height) == 1800) } finally { second.recycle() }
+                } finally { multi.delete() }
                 val reopened = Snapshots.load(snapshot, root)
                 check(reopened.pages.map(Page::note) == listOf("Fixture", ""))
                 check(reopened.options == job.options)
