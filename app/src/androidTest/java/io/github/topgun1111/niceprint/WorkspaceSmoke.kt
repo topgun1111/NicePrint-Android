@@ -36,6 +36,7 @@ class WorkspaceSmoke : Instrumentation() {
         val root = File(context.cacheDir, "smoke-" + UUID.randomUUID()).apply { mkdirs() }
         try {
             checkAutoRotation(root)
+            checkManualRotation(screen, root)
             val servers = org.json.JSONArray("""[{"ip":"100.70.0.11","ok":true},{"ip":"192.168.1.20","ok":false},{"ip":"8.8.8.8","ok":true}]""")
             val peers = org.json.JSONArray("""[{"ip":"192.168.1.20","ips":["100.70.0.11","100.70.0.12","100.70.0.13"]}]""")
             check(PcSharePeers.candidates(servers, peers, org.json.JSONArray("""["100.70.0.13"]""")) ==
@@ -128,6 +129,60 @@ class WorkspaceSmoke : Instrumentation() {
             runOnMainSync { screen.finish() }
             repeat(50) { if (files.any(File::exists)) Thread.sleep(100) }
             check(files.none(File::exists)) { "Closing the editor left imported files." }
+        }
+    }
+
+    private fun checkManualRotation(screen: Activity, root: File) {
+        val source = Bitmap.createBitmap(300, 200, Bitmap.Config.ARGB_8888)
+        val photo = File(root, "manual-turn.png")
+        try {
+            val canvas = android.graphics.Canvas(source)
+            canvas.drawColor(Color.RED)
+            val paint = android.graphics.Paint().apply { color = Color.BLUE }
+            canvas.drawRect(150f, 0f, 300f, 200f, paint)
+            photo.outputStream().use { check(source.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+        } finally { source.recycle() }
+        val page = openPages(photo, "Manual turn").single()
+        val settings = Options(mode = Mode.ONE, orientation = Orientation.PORTRAIT)
+        val turned = page.rotatedFrom(0, 1)
+        check(turned.turns == 1 && turned.rotationLocked)
+        check(turned.rotatedFrom(0, -1).turns == 0)
+        check(page.rotatedFrom(1, -1).turns == 0)
+        val job = Job(listOf(turned), settings)
+        val plan = job.layout.plan(0)
+        val image = previewBitmap(job, plan)
+        try {
+            check(Color.red(image.getPixel(image.width / 2, image.height * 2 / 5)) > 180)
+            check(Color.blue(image.getPixel(image.width / 2, image.height * 3 / 5)) > 180)
+        } finally { image.recycle() }
+
+        // Exercise the actual visible buttons and shared activity rotation path.
+        val activity = screen as MainActivity
+        val cls = MainActivity::class.java
+        val pages = cls.getDeclaredField("pages").apply { isAccessible = true }
+        val options = cls.getDeclaredField("options").apply { isAccessible = true }
+        val rebuild = cls.getDeclaredMethod("rebuild", Boolean::class.javaPrimitiveType!!).apply { isAccessible = true }
+        runOnMainSync {
+            val originalOptions = options.get(activity)
+            try {
+                pages.set(activity, listOf(page))
+                options.set(activity, settings)
+                rebuild.invoke(activity, false)
+                val rootView = activity.window.decorView
+                val right = checkNotNull(rootView.findViewWithTag<android.view.View>("Rotate selected image right"))
+                val left = checkNotNull(rootView.findViewWithTag<android.view.View>("Rotate selected image left"))
+                check(right.isShown && left.isShown)
+                check(right.performClick())
+                check((pages.get(activity) as List<*>).single().let { it as Page }.turns == 1)
+                check(left.performClick())
+                check((pages.get(activity) as List<*>).single().let { it as Page }.turns == 0)
+                check(left.performClick())
+                check((pages.get(activity) as List<*>).single().let { it as Page }.turns == 3)
+            } finally {
+                pages.set(activity, emptyList<Page>())
+                options.set(activity, originalOptions)
+                rebuild.invoke(activity, false)
+            }
         }
     }
 

@@ -46,6 +46,10 @@ class MainActivity : Activity() {
     private val prefs by lazy { getSharedPreferences("layout", MODE_PRIVATE) }
     private val pcDiscovery by lazy { PcPrinterDiscovery(applicationContext) }
     private lateinit var paper: PaperView
+    private lateinit var previewPane: LinearLayout
+    private lateinit var rotateLeft: TextView
+    private lateinit var rotateRight: TextView
+    private lateinit var rotationHint: TextView
     private lateinit var status: TextView
     private lateinit var summary: TextView
     private lateinit var panels: LinearLayout
@@ -242,6 +246,31 @@ class MainActivity : Activity() {
             onPlacement = { page, rect -> place(page, rect) }
             onInteractionFinished = { if (!busy) nextTask() }
         }
+        val rotationBar = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL or Gravity.CENTER_HORIZONTAL
+            setBackgroundColor(Color.rgb(233, 233, 233))
+        }
+        fun rotationButton(symbol: String, title: String, direction: Int) = label(symbol, 25f).apply {
+            gravity = Gravity.CENTER
+            contentDescription = title
+            tooltipText = title
+            tag = title
+            background = selectable()
+            isFocusable = true
+            setOnClickListener { rotateVisiblePage(direction) }
+        }
+        rotateLeft = rotationButton("↶", "Rotate selected image left", -1)
+        rotateRight = rotationButton("↷", "Rotate selected image right", 1)
+        rotationHint = label("Rotate image", 12f).apply { gravity = Gravity.CENTER }
+        rotationBar.addView(rotateLeft, LinearLayout.LayoutParams(dp(52), dp(44)))
+        rotationBar.addView(rotationHint, LinearLayout.LayoutParams(-2, -1).apply {
+            leftMargin = dp(6); rightMargin = dp(6)
+        })
+        rotationBar.addView(rotateRight, LinearLayout.LayoutParams(dp(52), dp(44)))
+        previewPane = column().apply {
+            addView(rotationBar, LinearLayout.LayoutParams(-1, dp(44)))
+            addView(paper, LinearLayout.LayoutParams(-1, 0, 1f))
+        }
         root.addView(middle, LinearLayout.LayoutParams(-1, 0, 1f))
         val footer = column().apply {
             setPadding(dp(8), dp(2), dp(8), dp(3))
@@ -264,9 +293,9 @@ class MainActivity : Activity() {
         middle.orientation = if (wide) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
         if (wide) {
             middle.addView(panels, LinearLayout.LayoutParams(dp(240), -1))
-            middle.addView(paper, LinearLayout.LayoutParams(0, -1, 1f))
+            middle.addView(previewPane, LinearLayout.LayoutParams(0, -1, 1f))
         } else {
-            middle.addView(paper, LinearLayout.LayoutParams(-1, 0, if (panelOpen) 2f else 1f))
+            middle.addView(previewPane, LinearLayout.LayoutParams(-1, 0, if (panelOpen) 2f else 1f))
             middle.addView(panels, if (panelOpen) LinearLayout.LayoutParams(-1, 0, 1f) else LinearLayout.LayoutParams(-1, dp(40)))
         }
         tabContents.visibility = if (wide || panelOpen) View.VISIBLE else View.GONE
@@ -539,7 +568,7 @@ class MainActivity : Activity() {
     private fun pageMenu(page: Int) {
         select(page, true)
         val actions = listOf(
-            "Rotate left" to { rotatePage(page, 3) },
+            "Rotate left" to { rotatePage(page, -1) },
             "Rotate right" to { rotatePage(page, 1) },
             "Move left on this side" to { swapDirection(page, -1, 0) },
             "Move right on this side" to { swapDirection(page, 1, 0) },
@@ -575,8 +604,42 @@ class MainActivity : Activity() {
         edit(page) { it.copy(turns = (it.turns + autoTurn(page)) % 4, placement = box) }
     }
 
+    private fun rotateVisiblePage(turn: Int) {
+        if (busy || job.layout.sideCount == 0) return
+        val visible = editorSide(index).slots.map { it.index }.filter { it in pages.indices }
+        val target = selected.takeIf { it in visible } ?: visible.singleOrNull()
+        if (target == null) {
+            showStatus("Tap an image on this side, then rotate it.")
+            return
+        }
+        rotatePage(target, turn)
+    }
+
     private fun rotatePage(page: Int, turn: Int) {
-        edit(page) { it.copy(turns = (it.turns + autoTurn(page) + turn) % 4, placement = null, rotationLocked = true) }
+        if (busy || page !in pages.indices) return
+        val displayedTurn = autoTurn(page)
+        pages = pages.toMutableList().apply {
+            this[page] = this[page].rotatedFrom(displayedTurn, turn)
+        }
+        selected = page
+        rebuild(focus = true)
+        showStatus(if (turn < 0) "Image rotated 90° left" else "Image rotated 90° right")
+    }
+
+    private fun updateRotationControls() {
+        if (!::rotationHint.isInitialized) return
+        val visible = if (job.layout.sideCount == 0) emptyList()
+            else job.layout.indexes(index).filter { it in pages.indices }
+        val target = selected.takeIf { it in visible } ?: visible.singleOrNull()
+        rotationHint.text = when {
+            target != null -> "Image " + (target + 1)
+            visible.isEmpty() -> "Rotate image"
+            else -> "Select an image"
+        }
+        for (button in listOf(rotateLeft, rotateRight)) {
+            button.isEnabled = visible.isNotEmpty()
+            button.alpha = if (button.isEnabled) 1f else .35f
+        }
     }
 
     private fun swapDirection(page: Int, dx: Int, dy: Int) {
@@ -678,6 +741,7 @@ class MainActivity : Activity() {
             PaperView.Selection(it.index, area, page.geometry.content(it.box, options, it.autoTurn))
         }
         paper.invalidate()
+        updateRotationControls()
     }
 
     private fun render() {
@@ -760,6 +824,7 @@ class MainActivity : Activity() {
         val sheets = if (options.usesDuplex) (sides + 1) / 2 else sides
         summary.text = "Paper: ${options.paper.name}   ·   Zoom: ${(paper.zoom * 100).toInt()}%   ·   Sheets: $sheets   ·   Side: ${if (sides == 0) 0 else index + 1}/$sides"
         status.text = currentStatus
+        updateRotationControls()
     }
 
     private fun open(snapshot: Boolean = false) {

@@ -28,6 +28,10 @@ internal data class Page(
 ) {
     val geometry = PageGeometry(size, photo = !pdf, turns = turns, hasNote = note.isNotBlank(),
         placement = placement, rotationLocked = rotationLocked)
+
+    // A manual turn is relative to what the user saw, including a previous automatic turn.
+    fun rotatedFrom(autoTurn: Int, direction: Int): Page = copy(
+        turns = Math.floorMod(turns + autoTurn + direction, 4), placement = null, rotationLocked = true)
 }
 
 internal data class Job(val pages: List<Page>, val options: Options, val copies: Int = 1) {

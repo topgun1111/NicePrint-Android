@@ -84,6 +84,24 @@ class LayoutTest {
         assertEquals(0, side.slots.single().autoTurn)
     }
 
+    @Test fun manualRotationKeepsMultiUpAndAsymmetricSheetArrangement() {
+        val photos = listOf(PageGeometry(Size(900, 600), photo = true),
+            PageGeometry(Size(600, 900), photo = true), PageGeometry(Size(600, 900), photo = true))
+        for (mode in listOf(Mode.TWO, Mode.TWO_PLUS_ONE, Mode.ONE_PLUS_TWO, Mode.FOUR)) {
+            val settings = Options(mode = mode)
+            val before = Layout(photos, settings)
+            val side = before.plan(0)
+            val slot = side.slots.first { it.index == 0 }
+            val changed = photos.toMutableList()
+            changed[0] = photos[0].copy(turns = (slot.autoTurn + 1) % 4, rotationLocked = true)
+            val after = Layout(changed, settings).plan(0)
+            assertEquals(mode.name, side.size, after.size)
+            assertEquals(mode.name, side.grid, after.grid)
+            assertEquals(0, after.slots.first { it.index == 0 }.autoTurn)
+            assertEquals(side.slots.map { it.box }, after.slots.map { it.box })
+        }
+    }
+
     @Test fun noEnlargementKeepsPhysicalImageSize() {
         val result = fit(Size(72, 144), Box(0f, 0f, 300f, 500f), enlarge = false)
         assertEquals(Box(114f, 178f, 72f, 144f), result)

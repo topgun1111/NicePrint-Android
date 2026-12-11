@@ -122,15 +122,19 @@ internal class Layout(private val pages: List<PageGeometry>, val options: Option
                     val fittedSlots = slots.map { slot ->
                         if (slot.index < 0) return@map slot
                         val page = pages[slot.index]
-                        // A single-page sheet keeps its paper orientation during manual image edits.
+                        // Manual rotation is a content edit, not a request to rearrange the sheet.
+                        // Score auto-layout using the original photo orientation, but render the
+                        // explicitly rotated content and never auto-turn a locked image.
+                        val scoringPage = if (page.rotationLocked)
+                            page.copy(turns = 0, placement = null, rotationLocked = false) else page
                         var area = if (grid.capacity == 1) fit(page.size, slot.box).area
-                            else page.content(slot.box, options).area
+                            else scoringPage.content(slot.box, options).area
                         var fitted = slot
-                        if (grid.capacity > 1 && options.mode != Mode.BOOKLET && page.canAutoRotate) {
-                            val turnedArea = page.content(slot.box, options, autoTurn = 1).area
+                        if (grid.capacity > 1 && options.mode != Mode.BOOKLET && scoringPage.canAutoRotate) {
+                            val turnedArea = scoringPage.content(slot.box, options, autoTurn = 1).area
                             if (turnedArea > area + .01) {
                                 area = turnedArea
-                                fitted = slot.copy(autoTurn = 1)
+                                if (page.canAutoRotate) fitted = slot.copy(autoTurn = 1)
                                 turns++
                             }
                         }
